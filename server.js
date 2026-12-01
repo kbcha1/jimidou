@@ -25,6 +25,13 @@ const MOVE_SPEED = 260;
 const JUMP_VY = -700;
 const GRAVITY = 1900;
 
+// 多场景：地形（地面高度）与手感（重力 / 跳跃初速）各不相同，每局随机选一个
+const SCENES = [
+  { id: 0, name: '草原擂台', ground: 332, gravity: 1900, jumpVy: -700 },
+  { id: 1, name: '雪地高台', ground: 284, gravity: 1700, jumpVy: -770 },
+  { id: 2, name: '熔岩深坑', ground: 388, gravity: 2050, jumpVy: -650 },
+];
+
 // ---------- 数值 ----------
 const MAX_HP = 100;
 const MAX_ST = 100;
@@ -119,6 +126,7 @@ class Match {
     this.winner = null;
     this.fighters = {};
     this.fx = [];
+    this.scene = SCENES[Math.floor(Math.random() * SCENES.length)];
     for (const e of entries) {
       this.fighters[e.pid] = {
         pid: e.pid,
@@ -126,7 +134,7 @@ class Match {
         name: CHARS[e.char].name,
         playerName: e.playerName,
         x: e.side === 1 ? 250 : WORLD_W - 250,
-        y: GROUND_Y,
+        y: this.scene.ground,
         vx: 0, vy: 0,
         onGround: true,
         facing: e.side === 1 ? 1 : -1,
@@ -232,7 +240,7 @@ class Match {
         if (pick.st) f.st = Math.min(MAX_ST, f.st + pick.st);
         if (pick.teleport) {
           f.x = clamp(foe.x - foe.facing * 110, WALL_PAD, WORLD_W - WALL_PAD);
-          f.y = GROUND_Y;
+          f.y = this.scene.ground;
           f.vy = 0;
           f.onGround = true;
         }
@@ -262,14 +270,14 @@ class Match {
       if (f.input.right) dir += 1;
       f.vx = dir * MOVE_SPEED;
       if (f.input.jump && f.onGround) {
-        f.vy = JUMP_VY;
+        f.vy = this.scene.jumpVy;
         f.onGround = false;
       }
       f.input.jump = false; // 跳跃为边沿触发
-      f.vy += GRAVITY * sec;
+      f.vy += this.scene.gravity * sec;
       f.x += f.vx * sec;
       f.y += f.vy * sec;
-      if (f.y >= GROUND_Y) { f.y = GROUND_Y; f.vy = 0; f.onGround = true; }
+      if (f.y >= this.scene.ground) { f.y = this.scene.ground; f.vy = 0; f.onGround = true; }
       f.x = clamp(f.x, WALL_PAD, WORLD_W - WALL_PAD);
 
       // 冷却
@@ -425,7 +433,7 @@ class Room {
     this.state = 'playing';
     this.broadcast({
       type: 'start',
-      world: { w: WORLD_W, h: WORLD_H, ground: GROUND_Y },
+      world: { w: WORLD_W, h: WORLD_H, ground: this.match.scene.ground, scene: this.match.scene.id, sceneName: this.match.scene.name },
       players: entries.map(e => ({ as: e.side, char: e.char, name: CHARS[e.char].name, playerName: e.playerName })),
     });
     broadcastLobby();
