@@ -1,0 +1,168 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <meta name="theme-color" content="#ffe9c7" />
+  <title>基米斗 · 在线对战</title>
+  <link rel="stylesheet" href="style.css" />
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🐱</text></svg>" />
+</head>
+<body>
+<div class="app">
+  <header class="topbar">
+    <h1 class="logo">基米斗<em>JIMI FIGHT</em></h1>
+    <div class="top-right">
+      <div class="me-name" id="me-name">你：—</div>
+      <div class="conn" id="conn"><span class="dot"></span>连接中…</div>
+    </div>
+  </header>
+
+  <!-- 大厅 -->
+  <section class="screen" id="lobby-screen">
+    <div class="panel">
+      <h2>公开大厅</h2>
+      <div class="mode-switch" id="mode-switch">
+        <button class="mode-btn active" data-mode="fight">基米斗</button>
+        <button class="mode-btn" data-mode="kill">基米杀</button>
+      </div>
+      <button class="btn primary" id="btn-create">＋ 创建房间</button>
+      <div class="room-list" id="room-list">
+        <div class="empty">暂无房间，创建一个开始对战吧</div>
+      </div>
+      <p class="tip" id="lobby-tip">创建房间 → 另一位玩家加入 → 各自选角色 → 自动开战</p>
+    </div>
+  </section>
+
+  <!-- 选角 -->
+  <section class="screen hidden" id="room-screen">
+    <div class="room-bar">
+      <span>房间号 <b id="room-code">----</b></span>
+      <span id="room-status">等待对手…</span>
+      <button class="btn ghost" id="btn-leave">离开</button>
+    </div>
+    <div class="panel">
+      <h2>选择角色</h2>
+      <div class="room-players" id="room-players"></div>
+      <div class="char-grid" id="char-grid"></div>
+      <button class="btn primary hidden" id="btn-start-kill">开始基米杀</button>
+      <p class="tip" id="select-tip">两位玩家都选定后自动开战</p>
+    </div>
+  </section>
+
+  <!-- 战斗 -->
+  <section class="screen hidden" id="game-screen">
+    <div class="hud">
+      <div class="fcard" id="fcard-a">
+        <div class="fname"><span id="name-a">—</span><small class="cname" id="cname-a"></small><i class="rage-badge" id="rage-badge-a">怒气 0</i></div>
+        <div class="bar hp"><i id="hp-a"></i></div>
+        <div class="bar st"><i id="st-a"></i></div>
+        <div class="bar rage"><i id="rage-a"></i></div>
+      </div>
+      <div class="vs">VS</div>
+      <div class="fcard right" id="fcard-b">
+        <div class="fname"><span id="name-b">—</span><small class="cname" id="cname-b"></small><i class="rage-badge" id="rage-badge-b">怒气 0</i></div>
+        <div class="bar hp"><i id="hp-b"></i></div>
+        <div class="bar st"><i id="st-b"></i></div>
+        <div class="bar rage"><i id="rage-b"></i></div>
+      </div>
+    </div>
+
+    <div class="stage">
+      <canvas id="game" width="1000" height="560" aria-label="格斗画布"></canvas>
+      <button class="leave-fab" id="btn-quit">✕</button>
+      <div class="overlay hidden" id="overlay">
+        <div class="panel">
+          <h2 id="overlay-title">准备开战</h2>
+          <p id="overlay-text"></p>
+          <button class="btn" id="btn-leave-game">离开房间</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="actionbar">
+      <div class="pad">
+        <button class="kbtn move" data-move="left">◀</button>
+        <button class="kbtn move" data-move="jump">跳</button>
+        <button class="kbtn move" data-move="right">▶</button>
+      </div>
+      <div class="skills">
+        <button class="kbtn skill" data-act="scratch"><b>抓挠</b><em>J</em><span class="cd"></span></button>
+        <button class="kbtn skill" data-act="hiss"><b>哈气</b><em>K</em><span class="cd"></span></button>
+        <button class="kbtn skill" data-act="gum"><b>口香糖</b><em>L</em><span class="cd"></span></button>
+        <button class="kbtn skill" data-act="skill" id="btn-skill"><b>主动技</b><em>U</em><span class="cd"></span></button>
+      </div>
+    </div>
+    <p class="tip small">A/D 移动 · W 跳 · J 抓挠 · K 哈气 · L 嚼口香糖 · U 主动技</p>
+  </section>
+
+  <!-- 基米杀 -->
+  <section class="screen hidden" id="kill-screen">
+    <div class="kill-topbar">
+      <span class="kill-title">基米杀 · 身份场</span>
+      <span class="kill-identity" id="k-my-identity">身份：—</span>
+      <button class="btn ghost" id="k-leave">离开</button>
+    </div>
+
+    <div class="kill-table">
+      <div class="kill-row kill-row-top">
+        <div class="kill-slot" data-pos="top"></div>
+      </div>
+      <div class="kill-row kill-row-mid">
+        <div class="kill-slot" data-pos="left"></div>
+        <div class="kill-center">
+          <div class="kill-piles">
+            <span>牌堆 <b id="k-deck">0</b></span>
+            <span>弃牌 <b id="k-discard">0</b></span>
+          </div>
+          <div class="kill-turn" id="k-turn">—</div>
+          <div class="kill-log" id="k-log"></div>
+        </div>
+        <div class="kill-slot" data-pos="right"></div>
+      </div>
+      <div class="kill-row kill-row-bottom">
+        <div class="kill-slot" data-pos="bottom"></div>
+      </div>
+    </div>
+
+    <div class="kill-handbar">
+      <div class="kill-hand" id="k-hand"></div>
+      <div class="kill-actions">
+        <button class="btn primary" id="k-endturn" disabled>结束回合</button>
+        <span class="kill-hint" id="k-hint"></span>
+      </div>
+    </div>
+
+    <!-- 选将 -->
+    <div class="kill-modal hidden" id="k-modal-pick">
+      <div class="kill-modal-card">
+        <h3>选择你的武将</h3>
+        <div class="kill-generals" id="k-generals"></div>
+        <p class="tip">点选武将即开战；超时将自动分配</p>
+      </div>
+    </div>
+    <!-- 响应 -->
+    <div class="kill-modal hidden" id="k-modal-resp">
+      <div class="kill-modal-card">
+        <h3 id="k-resp-title">请响应</h3>
+        <div class="kill-resp-cards" id="k-resp-cards"></div>
+        <div class="kill-resp-actions">
+          <button class="btn ghost" id="k-resp-skip">不出</button>
+        </div>
+      </div>
+    </div>
+    <!-- 结算 -->
+    <div class="kill-modal hidden" id="k-modal-end">
+      <div class="kill-modal-card">
+        <h2 id="k-end-title"></h2>
+        <p id="k-end-text"></p>
+        <button class="btn primary" id="k-end-back">返回大厅</button>
+      </div>
+    </div>
+  </section>
+</div>
+
+<script src="game.js?v=2"></script>
+<script src="kill.js?v=2"></script>
+</body>
+</html>
