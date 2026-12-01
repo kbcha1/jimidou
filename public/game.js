@@ -47,12 +47,46 @@
   let snap = null;
   let running = false;
   let ended = false;
-  let world = { w: 1000, h: 560, ground: 332 };
+  let world = { w: 1000, h: 560, ground: 332, scene: 0 };
+
+  // 与服务端 SCENES 对齐：三套场景的程序化背景配色（地形/手感差异由服务端 scene 参数决定）
+  const SCENES = [
+    { name: '草原擂台', skyTop: '#ffd9a0', skyBottom: '#ff9f8c', far: '#86b36a', far2: '#5e9a4a', ground: '#6fb04a', groundTop: '#9ad874', shadow: 'rgba(120,70,40,0.28)' },
+    { name: '雪地高台', skyTop: '#bcdcff', skyBottom: '#eef7ff', far: '#cfe0f0', far2: '#a9c4dd', ground: '#eef4fa', groundTop: '#ffffff', shadow: 'rgba(90,110,140,0.25)' },
+    { name: '熔岩深坑', skyTop: '#2a0a12', skyBottom: '#6e1818', far: '#3a1410', far2: '#24100c', ground: '#2b1410', groundTop: '#5a2418', shadow: 'rgba(0,0,0,0.45)' },
+  ];
+
+  // 每个角色的攻击表现配色：毛(前臂)、肉垫、利爪、挥弧主色/辅色
+  // 让抓挠的爪子长在猫自己身上、颜色跟立绘配套，而不是凭空多一只手
+  const CHAR_VFX = {
+    maimao: { fur: '#3a3a3a', pad: '#f6c6a8', claw: '#ffffff', glow: '#e8f0ff', glow2: '#9bb8e0' },
+    laowu:  { fur: '#e8913a', pad: '#f6c6a8', claw: '#fff3e0', glow: '#ffd166', glow2: '#ff7a59' },
+    wang:   { fur: '#e8e8e8', pad: '#f6c6a8', claw: '#ffffff', glow: '#ffe9a8', glow2: '#ffd166' },
+    maodie: { fur: '#e0a040', pad: '#f6c6a8', claw: '#fff3e0', glow: '#ffd166', glow2: '#c9b6ff' },
+    chouju: { fur: '#f0d8b0', pad: '#ffe4c4', claw: '#ffffff', glow: '#ffe9a8', glow2: '#ffb347' },
+  };
+  const DEFAULT_VFX = CHAR_VFX.laowu;
+  function charVfx(char) { return CHAR_VFX[char] || DEFAULT_VFX; }
 
   const SPRITES = {};
+  const SPRITES_BODY = {};   // 立绘去掉前腿后的「身体层」（攻击时用，让原前爪消失，杜绝第三只手）
+  const SPRITES_PAW = {};    // 从立绘抠出的前腿部件 {canvas,w,h,pivotX,pivotY,pivotCX,pivotCY}
+  // 前腿部件区域（cutout 画布坐标系，左上为原点）：裁切矩形 + 肩膀支点。
+  // 已逐角色截图校准：挥击时原前爪在身体层消失、真腿绕肩旋转，落地帧与缺口吻合。
+  const PAW_REGIONS = {
+    maimao: { x: 0,   y: 280, w: 90, h: 136, pivotX: 46,  pivotY: 283 },
+    laowu:  { x: 80,  y: 312, w: 78, h: 150, pivotX: 118, pivotY: 314 },
+    wang:   { x: 48,  y: 285, w: 62, h: 125, pivotX: 78,  pivotY: 287 },
+    maodie: { x: 118, y: 268, w: 44, h: 102, pivotX: 136, pivotY: 272 },
+    chouju: { x: 45,  y: 175, w: 52, h: 88,  pivotX: 70,  pivotY: 178 },
+  };
   let stageImg = null;
   const view = {};
   let fxList = [];
+  let particles = [];          // 独立粒子层（火花/碎屑/气泡），用 dt 更新
+  let shake = { t: 0, mag: 0, ox: 0, oy: 0 };  // 屏幕震动
+  let hitFlash = 0;            // 命中白闪剩余毫秒
+  let attackAnim = {};         // pid -> { t: 剩余ms, total, kind } 攻击动作动画（客户端本地驱动）
 
   const keys = { left: false, right: false };
   let jumpQueued = false;
@@ -146,26 +180,113 @@
         }
       }
     }
-    if (maxX <= minX || maxY <= minY) return { canvas: c, w: S, h: S };
+    if (maxX <= minX || maxY <= minY) return { canvas: c, w: S, h: S, full: c, offX: 0, offY: 0 };
 
     const w = maxX - minX + 1, h = maxY - minY + 1;
     const out = document.createElement('canvas');
     out.width = w; out.height = h;
     out.getContext('2d').drawImage(c, minX, minY, w, h, 0, 0, w, h);
-    return { canvas: out, w, h };
+    // full：去背景后、裁切前的 512 全图 + bbox 偏移；供干净部件对齐裁切复用
+    return { canvas: out, w, h, full: c, offX: minX, offY: minY };
+  }
+
+  // 把立绘的前腿抠成独立部件 + 生成「无前腿身体层」。
+  // 攻击时画身体层（原前爪消失）+ 旋转抠出的真前腿部件，从根上杜绝第三只手
+  function splitPawParts(id) {
+    const sp = SPRITES[id];
+    const r = PAW_REGIONS[id];
+    window['__split_' + id] = { hasSp: !!sp, spW: sp && sp.w, hasR: !!r, rKeys: r && Object.keys(r) };
+    if (!sp || !r) return;
+    // 部件：裁切前腿区域
+    const pc = document.createElement('canvas');
+    pc.width = r.w; pc.height = r.h;
+    pc.getContext('2d').drawImage(sp.canvas, r.x, r.y, r.w, r.h, 0, 0, r.w, r.h);
+    SPRITES_PAW[id] = {
+      canvas: pc, w: r.w, h: r.h,
+      pivotX: r.pivotX - r.x, pivotY: r.pivotY - r.y, // 支点在部件画布内
+      pivotCX: r.pivotX, pivotCY: r.pivotY,            // 支点在 cutout 全图坐标
+    };
+    // 身体层：复制立绘，用前腿部件的形状当蒙版精确擦除（destination-out），
+    // 缺口与抠出的前腿严丝合缝，不会留下生硬方洞
+    const bc = document.createElement('canvas');
+    bc.width = sp.w; bc.height = sp.h;
+    const bg = bc.getContext('2d');
+    bg.drawImage(sp.canvas, 0, 0);
+    bg.globalCompositeOperation = 'destination-out';
+    bg.drawImage(pc, r.x, r.y);
+    SPRITES_BODY[id] = { canvas: bc, w: sp.w, h: sp.h };
+  }
+
+  // 干净部件缓存版本号：Ardot 重新导出 <id>_body.png / <id>_paw.png 后，递增此值强制刷新
+  const CLEAN_PARTS_V = '1';
+  // 主立绘/舞台缓存版本号：替换 fighter/*.png 或 stage.jpg 后递增强制刷新
+  const SPRITE_V = '2';
+  // 优先加载 Ardot 导出的干净部件（根除运行时矩形抠图的碎片）：
+  //   <id>_body.png — 同帧导出、前腿图层已隐藏（前腿处透明）
+  //   <id>_paw.png  — 同帧导出、仅前腿图层可见（其余透明）
+  // 两者必须与 <id>.png 同源同尺寸同定位（同一 Ardot 帧 scale=1 导出），
+  // 代码按 cutout 算出的同一 bbox 对齐裁切，使 PAW_REGIONS 的 pivot 完全复用、无需重校。
+  // 任一加载失败 → 返回 null，调用方回退到 splitPawParts 运行时抠图，现有表现不变。
+  function loadCleanParts(id) {
+    return new Promise((resolve) => {
+      const sp = SPRITES[id];
+      const r = PAW_REGIONS[id];
+      if (!sp || !r || !sp.full) { resolve(null); return; }
+      const bodyImg = new Image();
+      const pawImg = new Image();
+      let done = 0, failed = false;
+      const finish = () => { if (++done === 2) build(); };
+      const onErr = () => { failed = true; finish(); };
+      bodyImg.onload = finish; bodyImg.onerror = onErr;
+      pawImg.onload = finish;  pawImg.onerror = onErr;
+      bodyImg.src = 'assets/fighter/' + id + '_body.png?v=' + CLEAN_PARTS_V;
+      pawImg.src = 'assets/fighter/' + id + '_paw.png?v=' + CLEAN_PARTS_V;
+
+      function build() {
+        if (failed) { resolve(null); return; }
+        try {
+          // 与 cutout 同源画布（去背景后的全图），按同一 bbox 裁切 → 与 SPRITES[id] 严丝合缝
+          const FW = sp.full.width, FH = sp.full.height;
+          const { offX, offY, w, h } = sp;
+          const bodyFull = document.createElement('canvas');
+          bodyFull.width = FW; bodyFull.height = FH;
+          bodyFull.getContext('2d').drawImage(bodyImg, 0, 0, FW, FH);
+          const pawFull = document.createElement('canvas');
+          pawFull.width = FW; pawFull.height = FH;
+          pawFull.getContext('2d').drawImage(pawImg, 0, 0, FW, FH);
+
+          const body = document.createElement('canvas'); body.width = w; body.height = h;
+          body.getContext('2d').drawImage(bodyFull, offX, offY, w, h, 0, 0, w, h);
+          const paw = document.createElement('canvas'); paw.width = w; paw.height = h;
+          paw.getContext('2d').drawImage(pawFull, offX, offY, w, h, 0, 0, w, h);
+
+          SPRITES_BODY[id] = { canvas: body, w, h };
+          // paw 画布现在是 cutout bbox 全图尺寸，pivot 局部坐标 == 全局坐标
+          SPRITES_PAW[id] = {
+            canvas: paw, w, h,
+            pivotX: r.pivotX, pivotY: r.pivotY,
+            pivotCX: r.pivotX, pivotCY: r.pivotY,
+            clean: true,
+          };
+          resolve(SPRITES_PAW[id]);
+        } catch (e) { resolve(null); }
+      }
+    });
   }
 
   (async () => {
     try {
       await Promise.all(CHAR_ORDER.map(async (id) => {
-        const img = await loadImage('assets/fighter/' + id + '.png');
+        const img = await loadImage('assets/fighter/' + id + '.png?v=' + SPRITE_V);
         SPRITES[id] = cutout(img);
+        const clean = await loadCleanParts(id); // 成功则覆盖 BODY/PAW；失败回退抠图
+        if (!clean) splitPawParts(id);
       }));
-      stageImg = await loadImage('assets/fighter/stage.jpg');
+      stageImg = await loadImage('assets/fighter/stage.jpg?v=' + SPRITE_V);
       refreshCharCardImages();
       if (window.JimiApp && typeof window.JimiApp._spriteReady === 'function') window.JimiApp._spriteReady();
     } catch (e) {
-      console.warn(e.message);
+      console.warn(e && e.message, e && e.stack);
     }
   })();
 
@@ -216,6 +337,127 @@
     setKill(h) { this._kill = h; },
     emit(type, payload) { if (this._kill && typeof this._kill[type] === 'function') this._kill[type](payload); },
     leaveRoom() { send({ type: 'leave' }); backToLobby(); },
+  };
+
+  // ---------- 调试入口（控制台直接调用，用于校准 PAW_REGIONS 抠图）----------
+  // dump(char): 导出「无前腿身体层」和「前腿部件」为 dataURL，新标签打开即可看抠得对不对
+  // preview(char): 在主画布中央循环播放该角色抓挠动画，截图看挥击是否穿帮
+  window.JimiDebug = {
+    _raf: null,
+    // 报告每个角色是否用上了 Ardot 干净部件（true）还是回退运行时抠图（false）
+    cleanStatus() {
+      const out = {};
+      for (const id of CHAR_ORDER) out[id] = !!(SPRITES_PAW[id] && SPRITES_PAW[id].clean);
+      return out;
+    },
+    dump(char) {
+      const b = SPRITES_BODY[char], p2 = SPRITES_PAW[char];
+      return {
+        body: b ? b.canvas.toDataURL('image/png') : null,
+        paw: p2 ? p2.canvas.toDataURL('image/png') : null,
+        region: PAW_REGIONS[char] || null,
+      };
+    },
+    preview(char) {
+      this.stop();
+      const sp = SPRITES[char];
+      if (!sp) { console.warn('sprite not ready:', char); return; }
+      showScreen('game');
+      const pid = '__dbg';
+      let last = performance.now();
+      attackAnim[pid] = { t: 320, total: 320, kind: 'scratch' };
+      view[pid] = { x: W / 2, y: world.ground, ready: true };
+      const p = { char, x: W / 2, y: world.ground, facing: 1, moving: false, onGround: true, hurt: 0, gum: 0 };
+      const loop = (now) => {
+        const dt = now - last; last = now;
+        const a = attackAnim[pid];
+        if (this._freeze != null) attackAnim[pid] = { t: Math.round(320 * (1 - this._freeze)), total: 320, kind: 'scratch' };
+        else if (!a || a.t <= 0) attackAnim[pid] = { t: 320, total: 320, kind: 'scratch' };
+        else a.t = Math.max(0, a.t - dt);
+        ctx.setTransform(1, 0, 0, 1, 0, 0);
+        ctx.clearRect(0, 0, W, H);
+        const sc = SCENES[world.scene] || SCENES[0];
+        ctx.fillStyle = sc.sky; ctx.fillRect(0, 0, W, H);
+        ctx.fillStyle = sc.ground; ctx.fillRect(0, world.ground, W, H - world.ground);
+        drawFighter(pid, p, now);
+        this._raf = requestAnimationFrame(loop);
+      };
+      this._raf = requestAnimationFrame(loop);
+    },
+    stop() { if (this._raf) cancelAnimationFrame(this._raf); this._raf = null; },
+    freeze(prog) { this._freeze = prog; },
+    unfreeze() { this._freeze = null; },
+    resplit(char) { splitPawParts(char); },
+    setRegion(char, region) {
+      PAW_REGIONS[char] = Object.assign({}, PAW_REGIONS[char], region);
+      splitPawParts(char);
+      return PAW_REGIONS[char];
+    },
+    // 显示某角色 cutout 大图 + 50px 坐标网格 + 当前 region 框/支点，截图可读坐标校准 PAW_REGIONS
+    grid(char) {
+      this.stop();
+      const sp = SPRITES[char]; if (!sp) { console.warn('sprite not ready:', char); return; }
+      const scale = 2;
+      const c = document.createElement('canvas');
+      c.width = Math.max(sp.w * scale, 1050); c.height = Math.max(sp.h * scale, 800);
+      c.style.cssText = 'position:fixed;top:0;left:0;background:#1a1a1a;z-index:99999;display:block;cursor:crosshair';
+      document.body.appendChild(c);
+      const g = c.getContext('2d');
+      g.fillStyle = '#1a1a1a'; g.fillRect(0, 0, c.width, c.height);
+      const tile = 16;
+      for (let y = 0; y < c.height; y += tile) for (let x = 0; x < c.width; x += tile) {
+        g.fillStyle = (((x / tile) + (y / tile)) % 2) ? '#ddd' : '#fff';
+        g.fillRect(x, y, tile, tile);
+      }
+      g.drawImage(sp.canvas, 0, 0, sp.w * scale, sp.h * scale);
+      g.strokeStyle = 'rgba(0,120,255,0.5)'; g.lineWidth = 1;
+      g.fillStyle = 'rgba(0,120,255,0.95)'; g.font = '11px monospace';
+      for (let x = 0; x <= sp.w; x += 50) { g.beginPath(); g.moveTo(x * scale, 0); g.lineTo(x * scale, sp.h * scale); g.stroke(); g.fillText(x, x * scale + 2, 12); }
+      for (let y = 0; y <= sp.h; y += 50) { g.beginPath(); g.moveTo(0, y * scale); g.lineTo(sp.w * scale, y * scale); g.stroke(); g.fillText(y, 2, y * scale + 11); }
+      const r = PAW_REGIONS[char];
+      if (r) { g.strokeStyle = 'red'; g.lineWidth = 2; g.strokeRect(r.x * scale, r.y * scale, r.w * scale, r.h * scale); g.fillStyle = 'red'; g.beginPath(); g.arc(r.pivotX * scale, r.pivotY * scale, 6, 0, Math.PI * 2); g.fill(); }
+    },
+    // 返回带坐标网格的 cutout 图 dataURL（不操作 DOM，避开页面重绘），用于存文件校准
+    gridDataURL(char) {
+      const sp = SPRITES[char]; if (!sp) return null;
+      const scale = 2;
+      const c = document.createElement('canvas');
+      c.width = sp.w * scale; c.height = sp.h * scale;
+      const g = c.getContext('2d');
+      const tile = 16;
+      for (let y = 0; y < c.height; y += tile) for (let x = 0; x < c.width; x += tile) {
+        g.fillStyle = (((x / tile) + (y / tile)) % 2) ? '#ddd' : '#fff';
+        g.fillRect(x, y, tile, tile);
+      }
+      g.drawImage(sp.canvas, 0, 0, sp.w * scale, sp.h * scale);
+      g.strokeStyle = 'rgba(0,120,255,0.6)'; g.lineWidth = 1;
+      g.fillStyle = 'rgba(0,80,200,0.95)'; g.font = 'bold 13px monospace';
+      for (let x = 0; x <= sp.w; x += 50) { g.beginPath(); g.moveTo(x * scale, 0); g.lineTo(x * scale, sp.h * scale); g.stroke(); g.fillText(x, x * scale + 2, 14); }
+      for (let y = 0; y <= sp.h; y += 50) { g.beginPath(); g.moveTo(0, y * scale); g.lineTo(sp.w * scale, y * scale); g.stroke(); g.fillText(y, 2, y * scale + 13); }
+      const r = PAW_REGIONS[char];
+      if (r) { g.strokeStyle = 'red'; g.lineWidth = 3; g.strokeRect(r.x * scale, r.y * scale, r.w * scale, r.h * scale); g.fillStyle = 'red'; g.beginPath(); g.arc(r.pivotX * scale, r.pivotY * scale, 7, 0, Math.PI * 2); g.fill(); }
+      return c.toDataURL('image/png');
+    },
+    info(char) {
+      const sp = SPRITES[char]; const r = PAW_REGIONS[char]; const paw = SPRITES_PAW[char];
+      return { w: sp && sp.w, h: sp && sp.h, region: r, pawClean: paw && paw.clean, pawW: paw && paw.w, pawH: paw && paw.h };
+    },
+    showParts(char) {
+      document.querySelectorAll('.dbgparts').forEach(e => e.remove());
+      const wrap = document.createElement('div');
+      wrap.className = 'dbgparts';
+      wrap.style.cssText = 'position:fixed;right:8px;top:8px;background:#1a1a1a;padding:8px;z-index:99999;color:#eee;font:12px sans-serif;border:1px solid #555;';
+      const mk = (label, img) => {
+        const d = document.createElement('div'); d.style.marginBottom = '6px';
+        const t = document.createElement('div'); t.textContent = label; d.appendChild(t);
+        if (img && img.canvas) { const c = document.createElement('canvas'); c.width = img.canvas.width; c.height = img.canvas.height; c.getContext('2d').drawImage(img.canvas, 0, 0); c.style.maxWidth = '220px'; c.style.background = 'repeating-conic-gradient(#444 0% 25%, #666 0% 50%) 50% / 12px 12px'; c.style.border = '1px solid #777'; d.appendChild(c); }
+        else t.textContent += ' (无)';
+        return d;
+      };
+      wrap.appendChild(mk('BODY 去前腿: ' + char, SPRITES_BODY[char]));
+      wrap.appendChild(mk('PAW 前腿: ' + char, SPRITES_PAW[char]));
+      document.body.appendChild(wrap);
+    },
   };
 
   setInterval(() => send({ type: 'ping' }), HEARTBEAT_MS);
@@ -434,6 +676,7 @@
     running = true;
     snap = null;
     fxList = [];
+    attackAnim = {};
     for (const k in view) delete view[k];
 
     const mine = players.find(p => p.as === mySide);
@@ -488,15 +731,61 @@
     backToLobby();
   });
 
+  // ---------- 音效 ----------
+  const SFX = {
+    hiss: ['assets/audio/hiss_1.wav', 'assets/audio/hiss_2.wav'],
+    scratch: ['assets/audio/scratch_1.wav', 'assets/audio/scratch_2.wav'],
+    gum: ['assets/audio/gum.wav'],
+  };
+  // 不同音效音量平衡：短促动作音适中，持续背景音更低避免盖过其他音效
+  const SFX_VOLUME = { hiss: 0.85, scratch: 0.7, gum: 0.5 };
+  const sfxCache = {};
+  function loadSfx() {
+    for (const [name, urls] of Object.entries(SFX)) {
+      sfxCache[name] = urls.map((u) => {
+        const a = new Audio();
+        a.src = u;
+        a.preload = 'auto';
+        return a;
+      });
+    }
+  }
+  function playSfx(name) {
+    const arr = sfxCache[name];
+    if (!arr || !arr.length) return;
+    const a = arr[(Math.random() * arr.length) | 0];
+    try {
+      a.currentTime = 0;
+      a.volume = SFX_VOLUME[name] != null ? SFX_VOLUME[name] : 0.8;
+      const p = a.play();
+      if (p && p.catch) p.catch(() => {});
+    } catch (e) {}
+  }
+  // 浏览器自动播放策略：首次用户交互后静音解锁音频
+  function unlockAudio() {
+    for (const arr of Object.values(sfxCache)) {
+      for (const a of arr) {
+        a.muted = true;
+        const p = a.play();
+        if (p && p.then) p.then(() => { a.pause(); a.currentTime = 0; a.muted = false; }).catch(() => { a.muted = false; });
+      }
+    }
+    window.removeEventListener('pointerdown', unlockAudio);
+    window.removeEventListener('keydown', unlockAudio);
+  }
+  window.addEventListener('pointerdown', unlockAudio);
+  window.addEventListener('keydown', unlockAudio);
+  loadSfx();
+
   // ---------- 输入：键盘 ----------
   const MOVE_KEYS = { a: 'left', arrowleft: 'left', d: 'right', arrowright: 'right' };
   const ACT_KEYS = { j: 'scratch', k: 'hiss', l: 'gum', u: 'skill' };
 
   window.addEventListener('keydown', (e) => {
     const k = e.key.toLowerCase();
-    if (MOVE_KEYS[k] || ACT_KEYS[k] || k === 'w' || k === 'arrowup' || k === ' ') e.preventDefault();
+    if (MOVE_KEYS[k] || ACT_KEYS[k] || k === ' ') e.preventDefault();
     if (MOVE_KEYS[k]) keys[MOVE_KEYS[k]] = true;
-    if (k === 'w' || k === 'arrowup') jumpQueued = true;
+    if (k === ' ') jumpQueued = true; // 跳跃：空格
     if (!e.repeat && ACT_KEYS[k]) doAction(ACT_KEYS[k]);
   });
   window.addEventListener('keyup', (e) => {
@@ -584,13 +873,175 @@
     }
   }
 
-  // ---------- 特效 ----------
+  // ---------- 特效：粒子层（独立于 fx 事件，用 dt 更新）----------
+  function spawnParticles(arr) {
+    const now = performance.now();
+    for (const p of arr) particles.push(Object.assign({ born: now }, p));
+    if (particles.length > 240) particles.splice(0, particles.length - 240);
+  }
+
+  function updateParticles(dt) {
+    const now = performance.now();
+    const k = dt / 1000;
+    const out = [];
+    for (const p of particles) {
+      if (now - p.born >= p.life) continue;
+      p.x += (p.vx || 0) * k;
+      p.y += (p.vy || 0) * k;
+      if (p.gravity) p.vy = (p.vy || 0) + p.gravity * k;
+      if (p.drag) { p.vx *= p.drag; p.vy *= p.drag; }
+      out.push(p);
+    }
+    particles = out;
+  }
+
+  function drawParticles() {
+    if (!particles.length) return;
+    const now = performance.now();
+    ctx.save();
+    ctx.globalCompositeOperation = 'lighter';
+    for (const p of particles) {
+      const t = (now - p.born) / p.life;
+      const alpha = Math.max(0, 1 - t);
+      if (p.kind === 'spark') {
+        ctx.globalAlpha = alpha;
+        ctx.fillStyle = p.color;
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, Math.max(0.5, p.size * (1 - t * 0.6)), 0, Math.PI * 2);
+        ctx.fill();
+      } else if (p.kind === 'puff') {
+        ctx.globalAlpha = alpha * 0.5;
+        ctx.fillStyle = p.color;
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, p.size * (1 + t * 1.6), 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+    ctx.restore();
+  }
+
+  // ---------- 屏幕震动 ----------
+  function addShake(mag, dur) {
+    shake.mag = Math.max(shake.mag, mag);
+    shake.t = Math.max(shake.t, dur);
+  }
+  function updateShake(dt) {
+    if (shake.t <= 0) { shake.ox = 0; shake.oy = 0; return; }
+    shake.t = Math.max(0, shake.t - dt);
+    const k = Math.max(0, shake.t / 220);
+    const m = shake.mag * k;
+    shake.ox = (Math.random() * 2 - 1) * m;
+    shake.oy = (Math.random() * 2 - 1) * m;
+    if (shake.t === 0) { shake.mag = 0; shake.ox = 0; shake.oy = 0; }
+  }
+
+  // ---------- 命中白闪 ----------
+  function addHitFlash() { hitFlash = 130; }
+  function updateHitFlash(dt) { hitFlash = Math.max(0, hitFlash - dt); }
+
+  // 攻击动作动画：每帧递减，到期自动清除
+  function updateAttackAnim(dt) {
+    for (const pid in attackAnim) {
+      const a = attackAnim[pid];
+      a.t -= dt;
+      if (a.t <= 0) delete attackAnim[pid];
+    }
+  }
+  // 由 fx 事件驱动：收到 slash / hiss 时（与服务器挥招同步）启动对应 pid 的动作动画
+  function triggerAttackAnim(pid, kind, dur) {
+    attackAnim[pid] = { t: dur, total: dur, kind };
+  }
+  function drawHitFlash() {
+    if (hitFlash <= 0) return;
+    ctx.save();
+    ctx.globalAlpha = (hitFlash / 130) * 0.16;
+    ctx.fillStyle = '#fff';
+    ctx.fillRect(0, 0, W, H);
+    ctx.restore();
+  }
+
+  // ---------- 特效事件入口：按 kind 派发粒子 / 震动 / 闪屏 ----------
   function addFx(ev) {
     const life = ev.kind === 'line' ? 1700 : ev.kind === 'dmg' ? 950 : 450;
     fxList.push(Object.assign({}, ev, { born: performance.now(), life }));
     if (fxList.length > 40) fxList.shift();
+
+    if (ev.kind === 'slash') {
+      triggerAttackAnim(ev.pid, 'scratch', 320); // 前爪抬起挥下动作动画
+      playSfx('scratch');
+      // 挥招：爪尖甩火花，颜色按攻击角色配套
+      const vfx = charVfx(charOf(ev.pid));
+      const facing = facingOf(ev.pid) || 1;
+      const sparks = [];
+      for (let i = 0; i < 7; i++) {
+        const ang = (facing > 0 ? -0.6 : Math.PI + 0.6) + (Math.random() - 0.5) * 1.3;
+        const sp = 130 + Math.random() * 230;
+        sparks.push({
+          kind: 'spark', x: ev.x + facing * 60, y: ev.y,
+          vx: Math.cos(ang) * sp, vy: Math.sin(ang) * sp - 40,
+          life: 300 + Math.random() * 180, size: 2 + Math.random() * 2.5,
+          color: Math.random() < 0.5 ? vfx.glow : vfx.claw,
+          drag: 0.92, gravity: 520,
+        });
+      }
+      spawnParticles(sparks);
+    } else if (ev.kind === 'dmg') {
+      // 命中：冲击火花 + 震动 + 白闪
+      const sparks = [];
+      const palette = ['#ffd166', '#ff5a5a', '#ffffff', '#ff9f43'];
+      for (let i = 0; i < 15; i++) {
+        const ang = Math.random() * Math.PI * 2;
+        const sp = 150 + Math.random() * 320;
+        sparks.push({
+          kind: 'spark', x: ev.x, y: ev.y,
+          vx: Math.cos(ang) * sp, vy: Math.sin(ang) * sp - 70,
+          life: 300 + Math.random() * 240, size: 2 + Math.random() * 3,
+          color: palette[(Math.random() * palette.length) | 0],
+          drag: 0.9, gravity: 640,
+        });
+      }
+      spawnParticles(sparks);
+      addShake(8, 200);
+      addHitFlash();
+    } else if (ev.kind === 'hiss') {
+      triggerAttackAnim(ev.pid, 'hiss', 300); // 哈气动作动画
+      playSfx('hiss');
+      // 哈气：紫色扩散碎屑
+      const sparks = [];
+      for (let i = 0; i < 10; i++) {
+        const ang = Math.random() * Math.PI * 2;
+        const sp = 60 + Math.random() * 150;
+        sparks.push({
+          kind: 'spark', x: ev.x, y: ev.y,
+          vx: Math.cos(ang) * sp, vy: Math.sin(ang) * sp - 30,
+          life: 380 + Math.random() * 200, size: 2 + Math.random() * 2,
+          color: '#c9b6ff', drag: 0.94, gravity: 0,
+        });
+      }
+      spawnParticles(sparks);
+    } else if (ev.kind === 'empower') {
+      // 强化：金色上升粒子
+      const sparks = [];
+      for (let i = 0; i < 12; i++) {
+        sparks.push({
+          kind: 'spark', x: ev.x + (Math.random() - 0.5) * 54, y: ev.y - 120 - Math.random() * 60,
+          vx: (Math.random() - 0.5) * 40, vy: -70 - Math.random() * 90,
+          life: 500 + Math.random() * 220, size: 2 + Math.random() * 2.5,
+          color: Math.random() < 0.5 ? '#ffd166' : '#ffffff',
+          drag: 0.96, gravity: 0,
+        });
+      }
+      spawnParticles(sparks);
+    } else if (ev.kind === 'gum') {
+      playSfx('gum');
+      spawnParticles([{
+        kind: 'puff', x: ev.x, y: ev.y - 120, vx: 0, vy: -40,
+        life: 600, size: 11, color: '#8ce27a', drag: 0.96, gravity: 0,
+      }]);
+    }
   }
 
+  // ---------- 特效绘制 ----------
   function drawFx(now) {
     fxList = fxList.filter(f => now - f.born < f.life);
     ctx.save();
@@ -599,36 +1050,12 @@
       const p = (now - f.born) / f.life;
       const alpha = 1 - p;
       if (f.kind === 'dmg') {
-        ctx.globalAlpha = alpha;
-        ctx.font = '900 34px "PingFang SC", "Microsoft YaHei", sans-serif';
-        ctx.lineWidth = 6;
-        ctx.strokeStyle = '#2f2a44';
-        const y = f.y - 40 - p * 46;
-        ctx.strokeText('-' + f.amount, f.x, y);
-        ctx.fillStyle = '#ff5a5a';
-        ctx.fillText('-' + f.amount, f.x, y);
+        drawHitImpact(f, p, alpha);
+        drawDamageNumber(f, p, alpha);
       } else if (f.kind === 'slash') {
-        const facing = facingOf(f.pid);
-        ctx.globalAlpha = alpha * 0.9;
-        ctx.strokeStyle = '#fff';
-        ctx.lineWidth = 9;
-        ctx.beginPath();
-        const a0 = facing > 0 ? -0.9 : Math.PI - 0.9;
-        const a1 = facing > 0 ? 0.9 : Math.PI + 0.9;
-        ctx.arc(f.x, f.y, 62, a0 + p * 0.5, a1 + p * 0.5);
-        ctx.stroke();
-        ctx.strokeStyle = '#ffd166';
-        ctx.lineWidth = 4;
-        ctx.stroke();
+        drawSlash(f, p, alpha);
       } else if (f.kind === 'hiss') {
-        ctx.globalAlpha = alpha * 0.75;
-        ctx.strokeStyle = '#ffffff';
-        ctx.lineWidth = 4;
-        for (let i = 0; i < 3; i++) {
-          ctx.beginPath();
-          ctx.arc(f.x, f.y, 18 + p * 46 + i * 12, 0, Math.PI * 2);
-          ctx.stroke();
-        }
+        drawHiss(f, p, alpha);
       } else if (f.kind === 'empower') {
         ctx.globalAlpha = alpha;
         ctx.fillStyle = '#ffd166';
@@ -638,6 +1065,87 @@
         const pos = fighterPos(f.pid);
         if (pos) drawBubble(pos.x, pos.y - FIGHTER_H - 26, f.text, alpha);
       }
+    }
+    ctx.restore();
+  }
+
+  // 挥招：多层发光月牙弧（外发光 + 主弧 + 亮芯），颜色按攻击角色配套，朝向对手
+  function drawSlash(f, p, alpha) {
+    const facing = facingOf(f.pid) || 1;
+    const vfx = charVfx(charOf(f.pid));
+    ctx.save();
+    ctx.globalCompositeOperation = 'lighter';
+    ctx.lineCap = 'round';
+    const base = facing > 0 ? -0.95 : Math.PI - 0.95;
+    const a0 = base + p * 0.6;
+    const a1 = a0 + 1.9;
+    // 外发光
+    ctx.globalAlpha = alpha * 0.5;
+    ctx.strokeStyle = vfx.glow2;
+    ctx.lineWidth = 16;
+    ctx.beginPath(); ctx.arc(f.x, f.y, 66, a0, a1); ctx.stroke();
+    // 主弧
+    ctx.globalAlpha = alpha * 0.95;
+    ctx.strokeStyle = vfx.glow;
+    ctx.lineWidth = 8;
+    ctx.beginPath(); ctx.arc(f.x, f.y, 66, a0, a1); ctx.stroke();
+    // 亮芯
+    ctx.globalAlpha = alpha;
+    ctx.strokeStyle = vfx.claw;
+    ctx.lineWidth = 3;
+    ctx.beginPath(); ctx.arc(f.x, f.y, 66, a0, a1); ctx.stroke();
+    ctx.restore();
+  }
+
+  // 命中：扩散冲击环 + 中心径向爆闪
+  function drawHitImpact(f, p, alpha) {
+    ctx.save();
+    ctx.globalCompositeOperation = 'lighter';
+    const r = 10 + p * 82;
+    ctx.globalAlpha = alpha * 0.8;
+    ctx.strokeStyle = '#fff2c2';
+    ctx.lineWidth = 6 * (1 - p * 0.5);
+    ctx.beginPath(); ctx.arc(f.x, f.y, r, 0, Math.PI * 2); ctx.stroke();
+    ctx.globalAlpha = alpha * 0.5;
+    ctx.strokeStyle = '#ff7a59';
+    ctx.lineWidth = 3;
+    ctx.beginPath(); ctx.arc(f.x, f.y, r * 0.7, 0, Math.PI * 2); ctx.stroke();
+    const grd = ctx.createRadialGradient(f.x, f.y, 0, f.x, f.y, 42 * (1 - p * 0.5));
+    grd.addColorStop(0, 'rgba(255,255,255,' + (alpha * 0.9) + ')');
+    grd.addColorStop(1, 'rgba(255,180,80,0)');
+    ctx.globalAlpha = 1;
+    ctx.fillStyle = grd;
+    ctx.beginPath(); ctx.arc(f.x, f.y, 42 * (1 - p * 0.5), 0, Math.PI * 2); ctx.fill();
+    ctx.restore();
+  }
+
+  // 伤害数字：前 1/4 生命放大回弹，再上升淡出
+  function drawDamageNumber(f, p, alpha) {
+    const pop = p < 0.25 ? 1 + (0.25 - p) * 2.4 : 1;
+    ctx.save();
+    ctx.translate(f.x, f.y - 40 - p * 46);
+    ctx.scale(pop, pop);
+    ctx.globalAlpha = alpha;
+    ctx.font = '900 34px "PingFang SC", "Microsoft YaHei", sans-serif';
+    ctx.textAlign = 'center';
+    ctx.lineWidth = 6;
+    ctx.strokeStyle = '#2f2a44';
+    ctx.strokeText('-' + f.amount, 0, 0);
+    ctx.fillStyle = '#ff5a5a';
+    ctx.fillText('-' + f.amount, 0, 0);
+    ctx.restore();
+  }
+
+  // 哈气：紫色同心冲击波
+  function drawHiss(f, p, alpha) {
+    ctx.save();
+    ctx.globalCompositeOperation = 'lighter';
+    for (let i = 0; i < 3; i++) {
+      const r = 18 + p * 46 + i * 12;
+      ctx.globalAlpha = alpha * (i === 0 ? 0.75 : 0.5);
+      ctx.strokeStyle = i === 0 ? '#e6dcff' : '#b79bff';
+      ctx.lineWidth = i === 0 ? 5 : 3;
+      ctx.beginPath(); ctx.arc(f.x, f.y, r, 0, Math.PI * 2); ctx.stroke();
     }
     ctx.restore();
   }
@@ -675,6 +1183,10 @@
     const p = snap && snap.players[pid];
     return p ? p.facing : 1;
   }
+  function charOf(pid) {
+    const p = snap && snap.players[pid];
+    return p ? p.char : null;
+  }
   function fighterPos(pid) {
     const v = view[pid];
     return v && v.ready ? v : null;
@@ -704,26 +1216,264 @@
   }
 
   // ---------- 渲染 ----------
-  function drawStage() {
-    if (stageImg) {
-      const s = Math.max(W / stageImg.width, H / stageImg.height);
-      const dw = stageImg.width * s, dh = stageImg.height * s;
-      ctx.drawImage(stageImg, (W - dw) / 2, (H - dh) / 2, dw, dh);
+  function roundRect(c, x, y, w, h, r) {
+    c.beginPath();
+    c.moveTo(x + r, y);
+    c.arcTo(x + w, y, x + w, y + h, r);
+    c.arcTo(x + w, y + h, x, y + h, r);
+    c.arcTo(x, y + h, x, y, r);
+    c.arcTo(x, y, x + w, y, r);
+    c.closePath();
+  }
+
+  // 远景装饰：草原远山 / 雪山 / 火山
+  function drawSceneBackdrop(s, gy) {
+    const now = performance.now();
+    if (world.scene === 1) {
+      const peaks = [0.1, 0.28, 0.45, 0.62, 0.8, 0.95];
+      ctx.fillStyle = s.far2;
+      for (const px of peaks) {
+        const cx = px * W, h = 150 + ((px * 137) % 60);
+        ctx.beginPath();
+        ctx.moveTo(cx - 90, gy); ctx.lineTo(cx, gy - h); ctx.lineTo(cx + 90, gy);
+        ctx.closePath(); ctx.fill();
+      }
+      ctx.fillStyle = s.far;
+      for (const px of peaks) {
+        const cx = px * W, h = 150 + ((px * 137) % 60);
+        ctx.beginPath();
+        ctx.moveTo(cx - 90, gy); ctx.lineTo(cx, gy - h); ctx.lineTo(cx, gy);
+        ctx.closePath(); ctx.fill();
+      }
+    } else if (world.scene === 2) {
+      const peaks = [0.18, 0.5, 0.82];
+      for (const px of peaks) {
+        const cx = px * W, h = 170 + ((px * 91) % 50);
+        const glow = ctx.createRadialGradient(cx, gy - h, 2, cx, gy - h, 70);
+        glow.addColorStop(0, 'rgba(255,140,40,0.55)');
+        glow.addColorStop(1, 'rgba(255,140,40,0)');
+        ctx.fillStyle = glow;
+        ctx.fillRect(cx - 80, gy - h - 60, 160, 120);
+        ctx.fillStyle = s.far2;
+        ctx.beginPath();
+        ctx.moveTo(cx - 100, gy); ctx.lineTo(cx - 14, gy - h);
+        ctx.lineTo(cx + 14, gy - h); ctx.lineTo(cx + 100, gy);
+        ctx.closePath(); ctx.fill();
+      }
     } else {
-      const g = ctx.createLinearGradient(0, 0, 0, H);
-      g.addColorStop(0, '#ffd9a0');
-      g.addColorStop(1, '#ff9f8c');
-      ctx.fillStyle = g;
-      ctx.fillRect(0, 0, W, H);
+      ctx.fillStyle = s.far2;
+      for (let i = 0; i < 4; i++) {
+        ctx.beginPath();
+        ctx.ellipse((i + 0.5) * (W / 4), gy, 170, 90, 0, Math.PI, 0);
+        ctx.fill();
+      }
+      ctx.fillStyle = s.far;
+      for (let i = 0; i < 5; i++) {
+        ctx.beginPath();
+        ctx.ellipse((i + 0.5) * (W / 5) + 60, gy, 150, 70, 0, Math.PI, 0);
+        ctx.fill();
+      }
+      ctx.fillStyle = 'rgba(255,255,255,0.7)';
+      for (let i = 0; i < 4; i++) {
+        const cx = ((i * 263 + now * 0.006) % (W + 200)) - 100;
+        const cy = 50 + (i % 2) * 30;
+        ctx.beginPath();
+        ctx.ellipse(cx, cy, 38, 16, 0, 0, Math.PI * 2);
+        ctx.ellipse(cx + 26, cy + 4, 28, 13, 0, 0, Math.PI * 2);
+        ctx.ellipse(cx - 24, cy + 6, 24, 11, 0, 0, Math.PI * 2);
+        ctx.fill();
+      }
     }
-    // 地面阴影带
+  }
+
+  // 氛围粒子：雪地飘雪 / 熔岩火星
+  function drawAmbient() {
+    const now = performance.now();
+    if (world.scene === 1) {
+      ctx.fillStyle = 'rgba(255,255,255,0.85)';
+      for (let i = 0; i < 60; i++) {
+        ctx.fillRect((i * 97 + now * 0.03) % W, (i * 53 + now * 0.05) % H, 2, 2);
+      }
+    } else if (world.scene === 2) {
+      for (let i = 0; i < 40; i++) {
+        const x = (i * 79 + now * 0.04) % W;
+        const y = H - ((i * 61 + now * 0.08) % H);
+        const a = 0.3 + ((i * 13) % 7) / 10;
+        ctx.fillStyle = 'rgba(255,' + (120 + (i % 4) * 30) + ',40,' + a + ')';
+        ctx.fillRect(x, y, 2.5, 2.5);
+      }
+    }
+  }
+
+  function drawStage() {
+    const s = SCENES[world.scene] || SCENES[0];
     const gy = world.ground;
+
+    // 天空渐变
+    const sky = ctx.createLinearGradient(0, 0, 0, H);
+    sky.addColorStop(0, s.skyTop);
+    sky.addColorStop(1, s.skyBottom);
+    ctx.fillStyle = sky;
+    ctx.fillRect(0, 0, W, H);
+
+    drawSceneBackdrop(s, gy);
+    drawAmbient();
+
+    // 地面 + 顶线高光
+    ctx.fillStyle = s.ground;
+    ctx.fillRect(0, gy, W, H - gy);
+    ctx.fillStyle = s.groundTop;
+    ctx.fillRect(0, gy - 3, W, 4);
+    // 地面阴影带
     const sg = ctx.createLinearGradient(0, gy - 10, 0, gy + 40);
-    sg.addColorStop(0, 'rgba(120, 70, 40, 0.28)');
-    sg.addColorStop(1, 'rgba(120, 70, 40, 0)');
+    sg.addColorStop(0, s.shadow);
+    sg.addColorStop(1, 'rgba(0,0,0,0)');
     ctx.fillStyle = sg;
     ctx.fillRect(0, gy - 10, W, 50);
+
+    // 场景名标签
+    ctx.save();
+    ctx.globalAlpha = 0.85;
+    ctx.fillStyle = 'rgba(0,0,0,0.35)';
+    roundRect(ctx, 10, 10, 116, 26, 6);
+    ctx.fill();
+    ctx.fillStyle = '#fff';
+    ctx.font = '900 14px "PingFang SC", "Microsoft YaHei", sans-serif';
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    ctx.fillText('地形 · ' + s.name, 18, 23);
+    ctx.restore();
   }
+
+  // 攻击动作动画：scratch=猫自己的前爪「抬起→挥下→收回」，hiss=身体前倾
+  // （已处于角色局部坐标系，朝右为前；w 为立绘绘制宽度，用于贴合前爪锚点）
+  function drawAttackAnim(anim, vfx, w, char, sp) {
+    const prog = 1 - anim.t / anim.total; // 0 -> 1
+    ctx.save();
+    if (anim.kind === 'scratch') {
+      // 优先用从立绘抠出的真前腿部件旋转挥击；无部件时兜底用手绘假爪
+      if (char && SPRITES_PAW[char]) drawPawPart(prog, char, sp, w);
+      else drawScratchMotion(prog, vfx, w);
+    } else if (anim.kind === 'hiss') {
+      const k = Math.sin(prog * Math.PI); // 0 -> 1 -> 0
+      ctx.translate(10 * k, 0); // 身体前倾
+    }
+    ctx.restore();
+  }
+
+  // 用从立绘抠出的真前腿部件，绕肩膀支点做「举起→挥下→收回」旋转（取代手绘假爪）
+  function drawPawPart(prog, char, sp, w) {
+    const paw = SPRITES_PAW[char];
+    const body = SPRITES[char];
+    if (!paw || !body) return;
+    const h = FIGHTER_H;
+    const s = w / body.w;                  // cutout坐标 → 局部绘制坐标 的缩放比
+    const plx = -w / 2 + paw.pivotCX * s;  // 支点（肩膀）在角色局部坐标系的位置
+    const ply = -h + paw.pivotCY * s;
+    // 角度：0 = 前腿落地朝下；负 = 向后上方举起；正 = 向前下方挥出
+    let ang;
+    if (prog < 0.34) {
+      ang = -1.3 * easeOutQuad(prog / 0.34);
+    } else if (prog < 0.72) {
+      ang = -1.3 + 2.7 * easeInQuad((prog - 0.34) / 0.38);
+    } else {
+      ang = 1.4 * (1 - easeOutQuad((prog - 0.72) / 0.28));
+    }
+    ctx.save();
+    ctx.translate(plx, ply);
+    ctx.rotate(ang);
+    ctx.scale(s, s);
+    ctx.drawImage(paw.canvas, -paw.pivotX, -paw.pivotY);
+    ctx.restore();
+  }
+
+  // 抓挠肢体动画：前腿根部锚点在猫身体前侧，爪尖做「蓄力抬起→向前挥下→收回落地」三段运动；
+  // 前臂从锚点连到爪尖（用角色毛色），表示这是猫自己抬起的前腿，不再是凭空多一只手
+  function drawScratchMotion(prog, vfx, w) {
+    const h = FIGHTER_H;
+    const rootX = w * 0.20;   // 前腿根部（身体前侧）
+    const rootY = -h * 0.34;
+    const baseX = w * 0.28;   // 前爪落地原位
+    const baseY = -h * 0.10;
+    let px, py, ang;
+    if (prog < 0.34) {
+      // 蓄力：前爪从落地原位向后上方抬起
+      const t = easeOutQuad(prog / 0.34);
+      px = baseX - 22 * t;
+      py = baseY - 52 * t;
+      ang = -1.45 + t * 0.25;
+    } else if (prog < 0.72) {
+      // 挥击：从后上快速向前下方划出
+      const t = easeInQuad((prog - 0.34) / 0.38);
+      const sx = baseX - 22, sy = baseY - 52;
+      const ex = baseX + 46, ey = baseY - 2;
+      px = sx + (ex - sx) * t;
+      py = sy + (ey - sy) * t;
+      ang = -1.2 + t * 2.3;
+    } else {
+      // 收回：回到落地原位（放下）
+      const t = (prog - 0.72) / 0.28;
+      const sx = baseX + 46, sy = baseY - 2;
+      px = sx + (baseX - sx) * t;
+      py = sy + (baseY - sy) * t;
+      ang = 1.1 - t * 1.3;
+    }
+    // 前臂：锚点 -> 爪尖（角色毛色），明确连在猫身体上
+    ctx.strokeStyle = vfx.fur;
+    ctx.lineWidth = 13;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(rootX, rootY);
+    ctx.lineTo(px, py);
+    ctx.stroke();
+    // 挥击瞬间叠加三道爪痕光迹
+    const swiping = prog >= 0.34 && prog <= 0.80;
+    drawPaw(px, py, ang, vfx, swiping);
+  }
+
+  // 画一只爪垫 + 三根利爪（局部坐标，沿 ang 方向）；swiping 时叠加爪痕光迹
+  function drawPaw(px, py, ang, vfx, swiping) {
+    ctx.save();
+    ctx.translate(px, py);
+    ctx.rotate(ang);
+    if (swiping) {
+      ctx.globalCompositeOperation = 'lighter';
+      ctx.globalAlpha = 0.55;
+      ctx.strokeStyle = vfx.glow;
+      ctx.lineWidth = 6;
+      ctx.lineCap = 'round';
+      for (let i = -1; i <= 1; i++) {
+        ctx.beginPath();
+        ctx.moveTo(-22, i * 7);
+        ctx.lineTo(18, i * 7);
+        ctx.stroke();
+      }
+      ctx.globalAlpha = 1;
+    }
+    // 爪垫
+    ctx.fillStyle = vfx.pad;
+    ctx.beginPath();
+    ctx.ellipse(0, 0, 11, 8, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(0,0,0,0.35)';
+    ctx.lineWidth = 2;
+    ctx.stroke();
+    // 三根利爪：沿挥动方向扇出
+    for (let i = -1; i <= 1; i++) {
+      const ca = i * 0.22;
+      ctx.strokeStyle = vfx.claw;
+      ctx.lineWidth = 5;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(0, 0);
+      ctx.lineTo(Math.cos(ca) * 20, Math.sin(ca) * 20);
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  function easeOutQuad(t) { return 1 - (1 - t) * (1 - t); }
+  function easeInQuad(t) { return t * t; }
 
   function drawFighter(pid, p, now) {
     const sp = SPRITES[p.char];
@@ -760,13 +1510,20 @@
 
     ctx.save();
     ctx.translate(x, y + bob);
-    ctx.scale(p.facing < 0 ? -1 : 1, 1);
-    ctx.drawImage(sp.canvas, -w / 2, -h, w, h);
+    // 新立绘源图朝左，facing=1 表示朝右，故 facing>0 时水平翻转显示
+    ctx.scale(p.facing > 0 ? -1 : 1, 1);
+    // 抓挠时画「无前腿身体层」：原前爪消失，再叠加挥动的前腿部件——不再出现第三只手
+    const anim = attackAnim[pid];
+    const scratching = !!(anim && anim.kind === 'scratch');
+    const base = scratching ? (SPRITES_BODY[p.char] || sp) : sp;
+    ctx.drawImage(base.canvas, -w / 2, -h, w, h);
     if (p.hurt) {
       ctx.globalCompositeOperation = 'lighter';
       ctx.globalAlpha = 0.45;
-      ctx.drawImage(sp.canvas, -w / 2, -h, w, h);
+      ctx.drawImage(base.canvas, -w / 2, -h, w, h);
     }
+    // 攻击动作动画（前爪抬起挥下 / 哈气前倾），在角色局部坐标系内绘制，已按 facing 翻转
+    if (anim) drawAttackAnim(anim, charVfx(p.char), w, p.char, sp);
     ctx.restore();
 
     // 嚼口香糖：绿色气泡
@@ -815,6 +1572,9 @@
   }
 
   function draw(now) {
+    ctx.save();
+    ctx.translate(shake.ox, shake.oy);   // 命中屏幕震动
+
     drawStage();
 
     if (snap && snap.players) {
@@ -834,11 +1594,20 @@
     }
 
     drawFx(now);
+    drawParticles();   // 粒子层在最上层
+    ctx.restore();
+
+    drawHitFlash();    // 全屏白闪不随震动偏移
   }
 
   function loop(now) {
     if (!lastT) lastT = now;
+    const dt = Math.min(50, now - lastT);
     lastT = now;
+    updateParticles(dt);
+    updateShake(dt);
+    updateHitFlash(dt);
+    updateAttackAnim(dt);
     draw(now);
     requestAnimationFrame(loop);
   }
