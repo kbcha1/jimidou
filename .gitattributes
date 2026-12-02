@@ -1,0 +1,2 @@
+# Shell 脚本必须使用 LF：CRLF 会导致远程部署报 INVALID_FUNCTION_SCRIPT
+*.sh text eol=lf
