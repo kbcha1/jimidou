@@ -6,7 +6,24 @@
 (() => {
   const canvas = document.getElementById('game');
   const ctx = canvas.getContext('2d');
-  const W = canvas.width, H = canvas.height;
+  // 画布逻辑尺寸随屏幕方向自适应：手机竖屏用更窄更高的画布，角色与场地更大
+  let W = canvas.width, H = canvas.height;
+  function fitCanvas() {
+    const portraitPhone = window.innerWidth <= 720 && window.innerHeight >= window.innerWidth;
+    const w = portraitPhone ? 720 : 1200;
+    const h = portraitPhone ? 760 : 700;
+    if (canvas.width !== w) canvas.width = w;
+    if (canvas.height !== h) canvas.height = h;
+    W = canvas.width;
+    H = canvas.height;
+  }
+  fitCanvas();
+  let fitTimer = null;
+  window.addEventListener('resize', () => {
+    clearTimeout(fitTimer);
+    fitTimer = setTimeout(fitCanvas, 150);
+  });
+  window.addEventListener('orientationchange', () => setTimeout(fitCanvas, 200));
 
   const $ = (id) => document.getElementById(id);
   const connEl = $('conn');
@@ -24,16 +41,21 @@
   const overlayText = $('overlay-text');
 
   const CHAR_INFO = {
-    maimao: { name: '奶牛猫', passive: '主动·战吼：随机喊话获得增益' },
-    laowu: { name: '老吴', passive: '被动：对奶牛猫伤害翻倍' },
-    wang: { name: '王之蔑视', passive: '主动：+30 怒气 +30 体力' },
-    maodie: { name: '耄耋', passive: '被动：哈气 3 次，下次抓挠 +20' },
-    chouju: { name: '丑橘', passive: '被动：嚼口香糖时对方每秒 -0.5 血' },
+    maimao: { name: '奶牛猫', passive: '主动·嗷呜冲锋：冲向对手并积攒怒气；被动·隔窗对峙：近身时怒气更快' },
+    laowu: { name: '老吴', passive: '主动·隔窗凝视：削弱对手伤害；被动·一动不动：站定叠凝视，抓挠消耗增伤' },
+    wang: { name: '王之蔑视', passive: '主动·王之蔑视：削弱对手后自身虚弱；被动·王之登场：开局加速与首击加成' },
+    maodie: { name: '耄耋', passive: '主动·登神长阶：获得 2 层龙相；被动·龙相：哈气叠层，抓挠消耗增伤' },
+    chouju: { name: '丑橘', passive: '主动·灵魂鬼脸：缩短对手攻击距离；被动·耐看：越挨挠越抗挠' },
   };
+  const SKILL_NAME = {
+    maimao: '嗷呜冲锋', laowu: '隔窗凝视', wang: '王之蔑视', maodie: '登神长阶', chouju: '灵魂鬼脸',
+  };
+  // 各角色主动技冷却（与服务端一致），用于按钮冷却遮罩
+  const SKILL_CD_MS = { maimao: 9000, laowu: 13000, wang: 12000, maodie: 12000, chouju: 11000 };
   const CHAR_ORDER = ['maimao', 'laowu', 'wang', 'maodie', 'chouju'];
 
   const HEARTBEAT_MS = 8000;
-  const FIGHTER_H = 176;
+  const FIGHTER_H = 128;
 
   let ws = null;
   let myPid = null;
@@ -47,7 +69,8 @@
   let snap = null;
   let running = false;
   let ended = false;
-  let world = { w: 1000, h: 560, ground: 332, scene: 0 };
+  let world = { w: 1200, h: 700, ground: 540, scene: 0, platforms: [] };
+  let camX = 0;   // 镜头横向偏移（世界坐标）
 
   // 与服务端 SCENES 对齐：三套场景的程序化背景配色（地形/手感差异由服务端 scene 参数决定）
   const SCENES = [
@@ -88,7 +111,8 @@
   let hitFlash = 0;            // 命中白闪剩余毫秒
   let attackAnim = {};         // pid -> { t: 剩余ms, total, kind } 攻击动作动画（客户端本地驱动）
 
-  const keys = { left: false, right: false };
+  const keys = { left: false, right: false, guard: false };
+  const lastDirTap = { left: 0, right: 0 };
   let jumpQueued = false;
   let lastT = 0;
 
@@ -490,6 +514,8 @@
           charGrid.classList.remove('hidden');
           buildCharGrid();
         }
+        const tools = $('room-tools');
+        if (tools) tools.classList.toggle('hidden', msg.mode === 'kill');
         break;
       case 'room':
         roomState = msg.room;
@@ -618,6 +644,20 @@
     } else {
       selectTip.textContent = '开战！';
     }
+
+    // 地图选择：房主可改，其他人只读
+    const picker = $('map-picker');
+    if (picker) {
+      const canPick = mySeat === 0 && roomState.state === 'waiting';
+      for (const btn of picker.querySelectorAll('.map-btn')) {
+        const v = btn.dataset.scene;
+        const active = v === 'random'
+          ? (roomState.sceneId === null || roomState.sceneId === undefined)
+          : Number(v) === roomState.sceneId;
+        btn.classList.toggle('active', active);
+        btn.disabled = !canPick;
+      }
+    }
   }
 
   // ---------- 基米杀 房间等待页 ----------
@@ -639,6 +679,8 @@
       ).join('');
     }
     charGrid.classList.add('hidden');
+    const tools = $('room-tools');
+    if (tools) tools.classList.add('hidden');
     const host = mySeat === 0;
     const startBtn = $('btn-start-kill');
     if (startBtn) {
@@ -675,6 +717,7 @@
     ended = false;
     running = true;
     snap = null;
+    camX = 0;
     fxList = [];
     attackAnim = {};
     for (const k in view) delete view[k];
@@ -690,9 +733,13 @@
     $('fcard-a').classList.toggle('me', mySide === 1);
     $('fcard-b').classList.toggle('me', mySide === 2);
 
-    // 主动技按钮：只有奶牛猫 / 王之蔑视可用
-    const hasSkill = mine && (mine.char === 'maimao' || mine.char === 'wang');
+    // 主动技按钮：五只猫都有专属技能
+    const hasSkill = !!mine;
     $('btn-skill').classList.toggle('hidden-skill', !hasSkill);
+    if (mine) {
+      const label = $('btn-skill').querySelector('b');
+      if (label) label.textContent = SKILL_NAME[mine.char] || '主动技';
+    }
 
     showOverlayHide();
     showScreen('game');
@@ -713,9 +760,22 @@
       if (tip) tip.textContent = selectedMode === 'kill'
         ? '创建房间 → 房主点开始 → 不足 4 人由电脑补位 · 4 人身份场'
         : '创建房间 → 另一位玩家加入 → 各自选角色 → 自动开战';
+      const aiBtn = document.getElementById('btn-create-ai');
+      if (aiBtn) aiBtn.classList.toggle('hidden', selectedMode !== 'fight');
     });
   }
   document.getElementById('btn-create').addEventListener('click', () => send({ type: 'create', mode: selectedMode }));
+  document.getElementById('btn-create-ai').addEventListener('click', () => send({ type: 'create', mode: 'fight', ai: true }));
+  document.getElementById('btn-random-char').addEventListener('click', () => {
+    const id = CHAR_ORDER[Math.floor(Math.random() * CHAR_ORDER.length)];
+    send({ type: 'pick', char: id });
+  });
+  for (const btn of document.querySelectorAll('#map-picker .map-btn')) {
+    btn.addEventListener('click', () => {
+      const v = btn.dataset.scene;
+      send({ type: 'map', sceneId: v === 'random' ? 'random' : Number(v) });
+    });
+  }
   const startKillBtn = document.getElementById('btn-start-kill');
   if (startKillBtn) startKillBtn.addEventListener('click', () => send({ type: 'start_kill' }));
   document.getElementById('btn-leave').addEventListener('click', () => {
@@ -783,16 +843,27 @@
 
   window.addEventListener('keydown', (e) => {
     const k = e.key.toLowerCase();
-    if (MOVE_KEYS[k] || ACT_KEYS[k] || k === ' ') e.preventDefault();
-    if (MOVE_KEYS[k]) keys[MOVE_KEYS[k]] = true;
+    if (MOVE_KEYS[k] || ACT_KEYS[k] || k === ' ' || k === 'shift') e.preventDefault();
+    if (MOVE_KEYS[k]) {
+      keys[MOVE_KEYS[k]] = true;
+      // 双击方向：翻滚
+      if (!e.repeat) {
+        const dir = MOVE_KEYS[k];
+        const now = performance.now();
+        if (now - lastDirTap[dir] < 280) doAction('dodge');
+        lastDirTap[dir] = now;
+      }
+    }
+    if (k === 'shift') keys.guard = true; // 格挡（按住）
     if (k === ' ') jumpQueued = true; // 跳跃：空格
     if (!e.repeat && ACT_KEYS[k]) doAction(ACT_KEYS[k]);
   });
   window.addEventListener('keyup', (e) => {
     const k = e.key.toLowerCase();
     if (MOVE_KEYS[k]) keys[MOVE_KEYS[k]] = false;
+    if (k === 'shift') keys.guard = false;
   });
-  window.addEventListener('blur', () => { keys.left = false; keys.right = false; });
+  window.addEventListener('blur', () => { keys.left = false; keys.right = false; keys.guard = false; });
 
   function doAction(act) {
     if (!running) return;
@@ -805,7 +876,13 @@
     const on = (e) => {
       e.preventDefault();
       if (dir === 'jump') jumpQueued = true;
-      else keys[dir] = true;
+      else {
+        keys[dir] = true;
+        // 双击方向：翻滚
+        const now = performance.now();
+        if (now - lastDirTap[dir] < 280) doAction('dodge');
+        lastDirTap[dir] = now;
+      }
     };
     const off = (e) => {
       e.preventDefault();
@@ -816,6 +893,16 @@
     btn.addEventListener('pointerleave', off);
     btn.addEventListener('pointercancel', off);
   }
+  // 格挡：按住
+  const guardBtn = document.getElementById('btn-guard');
+  if (guardBtn) {
+    const on = (e) => { e.preventDefault(); keys.guard = true; };
+    const off = (e) => { e.preventDefault(); keys.guard = false; };
+    guardBtn.addEventListener('pointerdown', on);
+    guardBtn.addEventListener('pointerup', off);
+    guardBtn.addEventListener('pointerleave', off);
+    guardBtn.addEventListener('pointercancel', off);
+  }
   for (const btn of document.querySelectorAll('[data-act]')) {
     btn.addEventListener('pointerdown', (e) => {
       e.preventDefault();
@@ -825,7 +912,7 @@
 
   setInterval(() => {
     if (!running) return;
-    send({ type: 'input', left: keys.left, right: keys.right, jump: jumpQueued });
+    send({ type: 'input', left: keys.left, right: keys.right, jump: jumpQueued, guard: keys.guard });
     jumpQueued = false;
   }, 33);
 
@@ -849,26 +936,32 @@
       setBar('hp-a', left.hp, 100);
       setBar('st-a', left.st, 100);
       setBar('rage-a', left.rage, 100);
-      $('rage-badge-a').textContent = '怒气 ' + Math.round(left.rage) + ' · 伤害 +' + (left.rage * 0.5).toFixed(1);
+      $('rage-badge-a').textContent = '怒气 ' + Math.round(left.rage) + ' · 伤害 +' + (left.rage * 0.15).toFixed(1);
     }
     if (right) {
       setBar('hp-b', right.hp, 100);
       setBar('st-b', right.st, 100);
       setBar('rage-b', right.rage, 100);
-      $('rage-badge-b').textContent = '怒气 ' + Math.round(right.rage) + ' · 伤害 +' + (right.rage * 0.5).toFixed(1);
+      $('rage-badge-b').textContent = '怒气 ' + Math.round(right.rage) + ' · 伤害 +' + (right.rage * 0.15).toFixed(1);
     }
 
-    // 技能冷却
+    // 技能冷却 / 怒气强化状态
     if (me) {
       for (const btn of document.querySelectorAll('[data-act]')) {
         const act = btn.dataset.act;
-        if (act === 'skill' && !(me.char === 'maimao' || me.char === 'wang')) continue;
         const remain = me.cd[act] || 0;
         const mask = btn.querySelector('.cd');
-        if (mask) mask.style.height = Math.min(100, (remain / (act === 'gum' ? 13000 : act === 'skill' ? 12000 : 1000)) * 100) + '%';
-        const noSt = (act === 'scratch' || act === 'hiss') && me.st < 5;
+        const cdMax = act === 'gum' ? 15000 : act === 'skill' ? (SKILL_CD_MS[me.char] || 12000) : 1000;
+        if (mask) mask.style.height = Math.min(100, (remain / cdMax) * 100) + '%';
+        const noSt = (act === 'scratch' || act === 'hiss') && me.st < 4;
         btn.classList.toggle('disabled', remain > 0 || noSt);
         btn.classList.toggle('ready', remain <= 0 && !noSt);
+        if (act === 'skill') {
+          const canBoost = me.rage >= 30 && remain <= 0;
+          btn.classList.toggle('boost', canBoost);
+          const label = btn.querySelector('b');
+          if (label) label.textContent = SKILL_NAME[me.char] || '主动技';
+        }
       }
     }
   }
@@ -1226,56 +1319,57 @@
     c.closePath();
   }
 
-  // 远景装饰：草原远山 / 雪山 / 火山
-  function drawSceneBackdrop(s, gy) {
+  // 远景装饰：草原远山 / 雪山 / 火山（沿地图宽度 ww 平铺）
+  function drawSceneBackdrop(s, gy, ww) {
     const now = performance.now();
     if (world.scene === 1) {
-      const peaks = [0.1, 0.28, 0.45, 0.62, 0.8, 0.95];
+      const step = 250;
       ctx.fillStyle = s.far2;
-      for (const px of peaks) {
-        const cx = px * W, h = 150 + ((px * 137) % 60);
+      for (let x = step / 2; x < ww + step; x += step) {
+        const h = 160 + ((x * 0.37) % 60);
         ctx.beginPath();
-        ctx.moveTo(cx - 90, gy); ctx.lineTo(cx, gy - h); ctx.lineTo(cx + 90, gy);
+        ctx.moveTo(x - 95, gy); ctx.lineTo(x, gy - h); ctx.lineTo(x + 95, gy);
         ctx.closePath(); ctx.fill();
       }
       ctx.fillStyle = s.far;
-      for (const px of peaks) {
-        const cx = px * W, h = 150 + ((px * 137) % 60);
+      for (let x = step; x < ww + step * 2; x += step) {
+        const h = 130 + ((x * 0.53) % 50);
         ctx.beginPath();
-        ctx.moveTo(cx - 90, gy); ctx.lineTo(cx, gy - h); ctx.lineTo(cx, gy);
+        ctx.moveTo(x - 85, gy); ctx.lineTo(x, gy - h); ctx.lineTo(x + 85, gy);
         ctx.closePath(); ctx.fill();
       }
     } else if (world.scene === 2) {
-      const peaks = [0.18, 0.5, 0.82];
-      for (const px of peaks) {
-        const cx = px * W, h = 170 + ((px * 91) % 50);
-        const glow = ctx.createRadialGradient(cx, gy - h, 2, cx, gy - h, 70);
+      const step = 300;
+      for (let x = step / 2; x < ww + step; x += step) {
+        const h = 170 + ((x * 0.31) % 50);
+        const glow = ctx.createRadialGradient(x, gy - h, 2, x, gy - h, 70);
         glow.addColorStop(0, 'rgba(255,140,40,0.55)');
         glow.addColorStop(1, 'rgba(255,140,40,0)');
         ctx.fillStyle = glow;
-        ctx.fillRect(cx - 80, gy - h - 60, 160, 120);
+        ctx.fillRect(x - 80, gy - h - 60, 160, 120);
         ctx.fillStyle = s.far2;
         ctx.beginPath();
-        ctx.moveTo(cx - 100, gy); ctx.lineTo(cx - 14, gy - h);
-        ctx.lineTo(cx + 14, gy - h); ctx.lineTo(cx + 100, gy);
+        ctx.moveTo(x - 100, gy); ctx.lineTo(x - 14, gy - h);
+        ctx.lineTo(x + 14, gy - h); ctx.lineTo(x + 100, gy);
         ctx.closePath(); ctx.fill();
       }
     } else {
       ctx.fillStyle = s.far2;
-      for (let i = 0; i < 4; i++) {
+      for (let x = 0; x < ww + 340; x += 340) {
         ctx.beginPath();
-        ctx.ellipse((i + 0.5) * (W / 4), gy, 170, 90, 0, Math.PI, 0);
+        ctx.ellipse(x, gy, 170, 90, 0, Math.PI, 0);
         ctx.fill();
       }
       ctx.fillStyle = s.far;
-      for (let i = 0; i < 5; i++) {
+      for (let x = 200; x < ww + 520; x += 320) {
         ctx.beginPath();
-        ctx.ellipse((i + 0.5) * (W / 5) + 60, gy, 150, 70, 0, Math.PI, 0);
+        ctx.ellipse(x, gy, 150, 70, 0, Math.PI, 0);
         ctx.fill();
       }
       ctx.fillStyle = 'rgba(255,255,255,0.7)';
-      for (let i = 0; i < 4; i++) {
-        const cx = ((i * 263 + now * 0.006) % (W + 200)) - 100;
+      const clouds = Math.ceil(ww / 240);
+      for (let i = 0; i < clouds; i++) {
+        const cx = ((i * 263 + now * 0.006) % (ww + 200)) - 100;
         const cy = 50 + (i % 2) * 30;
         ctx.beginPath();
         ctx.ellipse(cx, cy, 38, 16, 0, 0, Math.PI * 2);
@@ -1305,33 +1399,47 @@
     }
   }
 
+  // 世界层（调用前已按镜头平移）：背景 / 地面，按地图实际宽度绘制
   function drawStage() {
     const s = SCENES[world.scene] || SCENES[0];
     const gy = world.ground;
+    const ww = world.w || W;
 
-    // 天空渐变
-    const sky = ctx.createLinearGradient(0, 0, 0, H);
-    sky.addColorStop(0, s.skyTop);
-    sky.addColorStop(1, s.skyBottom);
-    ctx.fillStyle = sky;
-    ctx.fillRect(0, 0, W, H);
-
-    drawSceneBackdrop(s, gy);
-    drawAmbient();
+    drawSceneBackdrop(s, gy, ww);
 
     // 地面 + 顶线高光
     ctx.fillStyle = s.ground;
-    ctx.fillRect(0, gy, W, H - gy);
+    ctx.fillRect(0, gy, ww, H - gy);
     ctx.fillStyle = s.groundTop;
-    ctx.fillRect(0, gy - 3, W, 4);
+    ctx.fillRect(0, gy - 3, ww, 4);
     // 地面阴影带
     const sg = ctx.createLinearGradient(0, gy - 10, 0, gy + 40);
     sg.addColorStop(0, s.shadow);
     sg.addColorStop(1, 'rgba(0,0,0,0)');
     ctx.fillStyle = sg;
-    ctx.fillRect(0, gy - 10, W, 50);
+    ctx.fillRect(0, gy - 10, ww, 50);
 
-    // 场景名标签
+    drawPlatforms(s);
+  }
+
+  // 悬空平台：台面高光 + 主体 + 底部阴影，颜色跟随地形
+  function drawPlatforms(s) {
+    for (const p of (world.platforms || [])) {
+      ctx.fillStyle = 'rgba(0,0,0,0.16)';
+      roundRect(ctx, p.x + 6, p.y + 15, p.w - 12, 7, 4);
+      ctx.fill();
+      ctx.fillStyle = s.ground;
+      roundRect(ctx, p.x, p.y, p.w, 18, 5);
+      ctx.fill();
+      ctx.fillStyle = s.groundTop;
+      roundRect(ctx, p.x, p.y, p.w, 8, 4);
+      ctx.fill();
+    }
+  }
+
+  // 场景名标签（固定在屏幕左上，不随镜头移动）
+  function drawSceneLabel() {
+    const s = SCENES[world.scene] || SCENES[0];
     ctx.save();
     ctx.globalAlpha = 0.85;
     ctx.fillStyle = 'rgba(0,0,0,0.35)';
@@ -1475,6 +1583,16 @@
   function easeOutQuad(t) { return 1 - (1 - t) * (1 - t); }
   function easeInQuad(t) { return t * t; }
 
+  // 脚下最近的落脚面（平台优先于地面），用于影子与腾空高度
+  function surfaceBelow(x, y) {
+    let sy = world.ground;
+    for (const p of (world.platforms || [])) {
+      if (x < p.x - 26 || x > p.x + p.w + 26) continue;
+      if (p.y >= y - 2 && p.y < sy) sy = p.y;
+    }
+    return sy;
+  }
+
   function drawFighter(pid, p, now) {
     const sp = SPRITES[p.char];
     let v = view[pid];
@@ -1484,7 +1602,8 @@
     if (Math.abs(p.x - v.x) < 0.5 && Math.abs(p.y - v.y) < 0.5) v.ready = true;
 
     const x = v.x, y = v.y;
-    const air = Math.max(0, world.ground - y);
+    const surfaceY = surfaceBelow(x, y);
+    const air = Math.max(0, surfaceY - y);
 
     // 影子
     ctx.save();
@@ -1492,7 +1611,7 @@
     ctx.globalAlpha = 0.22 * shrink;
     ctx.fillStyle = '#3a2418';
     ctx.beginPath();
-    ctx.ellipse(x, world.ground + 2, 58 * shrink, 13 * shrink, 0, 0, Math.PI * 2);
+    ctx.ellipse(x, surfaceY + 2, 42 * shrink, 10 * shrink, 0, 0, Math.PI * 2);
     ctx.fill();
     ctx.restore();
 
@@ -1509,6 +1628,7 @@
     const bob = (p.moving && p.onGround) ? Math.sin(now / 70) * 4 : 0;
 
     ctx.save();
+    if (p.roll) ctx.globalAlpha = 0.6; // 翻滚时半透明，表现无敌帧
     ctx.translate(x, y + bob);
     // 新立绘源图朝左，facing=1 表示朝右，故 facing>0 时水平翻转显示
     ctx.scale(p.facing > 0 ? -1 : 1, 1);
@@ -1525,6 +1645,35 @@
     // 攻击动作动画（前爪抬起挥下 / 哈气前倾），在角色局部坐标系内绘制，已按 facing 翻转
     if (anim) drawAttackAnim(anim, charVfx(p.char), w, p.char, sp);
     ctx.restore();
+
+    // 格挡：身前蓝色护盾弧
+    if (p.guard) {
+      ctx.save();
+      ctx.globalAlpha = 0.8;
+      ctx.strokeStyle = '#6cc7ff';
+      ctx.lineWidth = 5;
+      ctx.lineCap = 'round';
+      const cx = x + p.facing * 8;
+      const cy = y - h * 0.48;
+      const a0 = p.facing > 0 ? -0.95 : Math.PI - 0.95;
+      ctx.beginPath();
+      ctx.arc(cx, cy, h * 0.42, a0, a0 + 1.9);
+      ctx.stroke();
+      ctx.restore();
+    }
+    // 眩晕：头顶「晕」
+    if (p.stun) {
+      ctx.save();
+      ctx.font = '900 18px "PingFang SC", "Microsoft YaHei", sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillStyle = '#ffd166';
+      ctx.strokeStyle = 'rgba(47,42,68,0.75)';
+      ctx.lineWidth = 3;
+      const sx = x + Math.sin(now / 150) * 8;
+      ctx.strokeText('晕', sx, y - h - 56);
+      ctx.fillText('晕', sx, y - h - 56);
+      ctx.restore();
+    }
 
     // 嚼口香糖：绿色气泡
     if (p.gum > 0) {
@@ -1569,12 +1718,64 @@
     }
 
     drawNameplate(x, y, p.playerName, pid === myPid);
+
+    // 机制层数角标：凝视 / 龙相 / 耐看
+    const tags = [];
+    if (p.gaze) tags.push('凝视×' + p.gaze);
+    if (p.dragon) tags.push('龙相×' + p.dragon);
+    if (p.tank) tags.push('耐看×' + p.tank);
+    if (tags.length) {
+      ctx.save();
+      ctx.font = '900 11px "PingFang SC", "Microsoft YaHei", sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.lineWidth = 3;
+      ctx.strokeStyle = 'rgba(47,42,68,0.75)';
+      ctx.fillStyle = '#fff';
+      const ty = y - FIGHTER_H - 54;
+      ctx.strokeText(tags.join('  '), x, ty);
+      ctx.fillText(tags.join('  '), x, ty);
+      ctx.restore();
+    }
+  }
+
+  // 镜头：双方能同屏时以中点为视口中心；拉开太远时跟随自己。地图窄于视口时固定
+  function updateCamera(dt) {
+    const ww = world.w || W;
+    let target = 0;
+    if (ww > W && snap && snap.players) {
+      const xs = Object.keys(snap.players).map(pid => snap.players[pid].x);
+      if (xs.length) {
+        const minX = Math.min.apply(null, xs);
+        const maxX = Math.max.apply(null, xs);
+        let center;
+        if (maxX - minX <= W - 160) {
+          center = (minX + maxX) / 2;
+        } else {
+          const me = snap.players[myPid];
+          center = me ? me.x : (minX + maxX) / 2;
+        }
+        target = Math.max(0, Math.min(ww - W, center - W / 2));
+      }
+    }
+    camX += (target - camX) * Math.min(1, dt / 90);
+    if (Math.abs(target - camX) < 0.2) camX = target;
   }
 
   function draw(now) {
     ctx.save();
     ctx.translate(shake.ox, shake.oy);   // 命中屏幕震动
 
+    // 天空铺满视口（不随镜头移动）
+    const s = SCENES[world.scene] || SCENES[0];
+    const sky = ctx.createLinearGradient(0, 0, 0, H);
+    sky.addColorStop(0, s.skyTop);
+    sky.addColorStop(1, s.skyBottom);
+    ctx.fillStyle = sky;
+    ctx.fillRect(0, 0, W, H);
+
+    ctx.save();
+    ctx.translate(-camX, 0);   // 镜头跟随
     drawStage();
 
     if (snap && snap.players) {
@@ -1597,6 +1798,10 @@
     drawParticles();   // 粒子层在最上层
     ctx.restore();
 
+    drawAmbient();     // 天气粒子固定在屏幕上
+    drawSceneLabel();  // 场景名固定在左上角
+    ctx.restore();
+
     drawHitFlash();    // 全屏白闪不随震动偏移
   }
 
@@ -1608,6 +1813,7 @@
     updateShake(dt);
     updateHitFlash(dt);
     updateAttackAnim(dt);
+    updateCamera(dt);
     draw(now);
     requestAnimationFrame(loop);
   }

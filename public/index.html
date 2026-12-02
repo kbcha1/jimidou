@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
   <meta name="theme-color" content="#ffe9c7" />
   <title>基米斗 · 在线对战</title>
   <link rel="stylesheet" href="style.css" />
@@ -27,6 +27,7 @@
         <button class="mode-btn" data-mode="kill">基米杀</button>
       </div>
       <button class="btn primary" id="btn-create">＋ 创建房间</button>
+      <button class="btn ghost" id="btn-create-ai">＋ 人机对战（打电脑）</button>
       <div class="room-list" id="room-list">
         <div class="empty">暂无房间，创建一个开始对战吧</div>
       </div>
@@ -45,6 +46,16 @@
       <h2>选择角色</h2>
       <div class="room-players" id="room-players"></div>
       <div class="char-grid" id="char-grid"></div>
+      <div class="room-tools" id="room-tools">
+        <button class="btn ghost" id="btn-random-char">随机选猫</button>
+        <div class="map-picker" id="map-picker">
+          <span class="map-label">地图</span>
+          <button class="map-btn" data-scene="random">随机</button>
+          <button class="map-btn" data-scene="0">草原擂台</button>
+          <button class="map-btn" data-scene="1">雪地高台</button>
+          <button class="map-btn" data-scene="2">熔岩深坑</button>
+        </div>
+      </div>
       <button class="btn primary hidden" id="btn-start-kill">开始基米杀</button>
       <p class="tip" id="select-tip">两位玩家都选定后自动开战</p>
     </div>
@@ -69,7 +80,7 @@
     </div>
 
     <div class="stage">
-      <canvas id="game" width="1000" height="560" aria-label="格斗画布"></canvas>
+      <canvas id="game" width="1200" height="700" aria-label="格斗画布"></canvas>
       <button class="leave-fab" id="btn-quit">✕</button>
       <div class="overlay hidden" id="overlay">
         <div class="panel">
@@ -85,6 +96,7 @@
         <button class="kbtn move" data-move="left">◀</button>
         <button class="kbtn move" data-move="jump">跳</button>
         <button class="kbtn move" data-move="right">▶</button>
+        <button class="kbtn move" id="btn-guard">防</button>
       </div>
       <div class="skills">
         <button class="kbtn skill" data-act="scratch"><b>抓挠</b><em>J</em><span class="cd"></span></button>
@@ -93,7 +105,7 @@
         <button class="kbtn skill" data-act="skill" id="btn-skill"><b>主动技</b><em>U</em><span class="cd"></span></button>
       </div>
     </div>
-    <p class="tip small">A/D 移动 · 空格 跳 · J 抓挠 · K 哈气 · L 嚼口香糖 · U 主动技</p>
+    <p class="tip small">A/D 移动 · 空格 跳 · J 抓挠/空中飞扑 · K 哈气 · L 口香糖 · U 主动技 · Shift 格挡 · 双击方向翻滚 · 防+跳下平台</p>
   </section>
 
   <!-- 基米杀 -->
@@ -162,7 +174,7 @@
   </section>
 </div>
 
-<script src="game.js?v=15"></script>
+<script src="game.js?v=25"></script>
 <script src="kill.js?v=9"></script>
 </body>
 </html>

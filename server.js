@@ -17,36 +17,82 @@ const TICK_MS = 1000 / 60;   // 物理步进 60Hz
 const SNAPSHOT_MS = 50;      // 快照广播 20Hz
 
 // ---------- 场地与物理 ----------
-const WORLD_W = 1000;
-const WORLD_H = 560;
+const WORLD_H = 700;
 const GROUND_Y = 332;        // 地面高度（角色脚底）
 const WALL_PAD = 90;
+const FOOT_PAD = 26;         // 平台落地判定的脚部横向容差
 const MOVE_SPEED = 260;
 const JUMP_VY = -700;
 const GRAVITY = 1900;
 
 // 多场景：地形（地面高度）与手感（重力 / 跳跃初速）各不相同，每局随机选一个
+// w：该地形的地图宽度（空间大小不同，客户端用镜头跟随展示）
+// platforms：可站立的悬空平台（x 左端、y 台面高度、w 宽度），单向平台，只能从上方落下
 const SCENES = [
-  { id: 0, name: '草原擂台', ground: 332, gravity: 1900, jumpVy: -700 },
-  { id: 1, name: '雪地高台', ground: 284, gravity: 1700, jumpVy: -770 },
-  { id: 2, name: '熔岩深坑', ground: 388, gravity: 2050, jumpVy: -650 },
+  {
+    id: 0, name: '草原擂台', ground: 540, gravity: 1900, jumpVy: -700, w: 1800,
+    platforms: [
+      { x: 200, y: 430, w: 200 },
+      { x: 470, y: 340, w: 190 },
+      { x: 760, y: 440, w: 220 },
+      { x: 820, y: 260, w: 180 },
+      { x: 1120, y: 350, w: 200 },
+      { x: 1450, y: 450, w: 200 },
+    ],
+  },
+  {
+    id: 1, name: '雪地高台', ground: 500, gravity: 1700, jumpVy: -770, w: 2200,
+    platforms: [
+      { x: 230, y: 400, w: 200 },
+      { x: 520, y: 300, w: 200 },
+      { x: 800, y: 200, w: 180 },
+      { x: 1060, y: 300, w: 200 },
+      { x: 1360, y: 380, w: 200 },
+      { x: 1700, y: 290, w: 180 },
+    ],
+  },
+  {
+    id: 2, name: '熔岩深坑', ground: 580, gravity: 2050, jumpVy: -650, w: 1600,
+    platforms: [
+      { x: 180, y: 490, w: 180 },
+      { x: 430, y: 400, w: 190 },
+      { x: 690, y: 310, w: 170 },
+      { x: 960, y: 420, w: 200 },
+      { x: 1250, y: 500, w: 180 },
+    ],
+  },
 ];
 
 // ---------- 数值 ----------
 const MAX_HP = 100;
 const MAX_ST = 100;
 const MAX_RAGE = 100;
-const ST_REGEN = 0.5;        // 每秒体力自然恢复（设为 0 即关闭）
+const ST_REGEN = 0.8;        // 每秒体力自然恢复（设为 0 即关闭）
 const GUM_TIME = 10000;      // 嚼口香糖持续 10s
-const GUM_CD = 13000;        // 口香糖冷却 13s
+const GUM_CD = 15000;        // 口香糖冷却 15s
 const ACTION_CD = 1000;      // 抓挠 / 哈气 冷却 1s
-const SKILL_CD = 12000;      // 主动技能冷却 12s
-const SCRATCH_COST = 5;
-const HISS_COST = 5;
-const SCRATCH_BASE = 5;      // 抓挠基础伤害
-const RAGE_DMG = 0.25;       // 每点怒气 +0.25 伤害（满怒 100 → +25）
-const REACH_X = 120;         // 抓挠横向判定
-const REACH_Y = 120;         // 抓挠纵向判定
+const SKILL_CD = 13000;      // 主动技能冷却 13s
+const SCRATCH_COST = 4;
+const HISS_COST = 4;
+const SCRATCH_BASE = 6;      // 抓挠基础伤害
+const RAGE_DMG = 0.15;       // 每点怒气 +0.15 伤害（满怒 100 → +15）
+const HISS_RAGE = 10;        // 哈气获得怒气
+const HURT_RAGE = 2;         // 受击获得怒气（追赶机制）
+const REACH_X = 105;         // 抓挠横向判定
+const REACH_Y = 95;          // 抓挠纵向判定
+
+// ---------- 基础操作机制 ----------
+const GUARD_SLOW = 0.4;      // 格挡时移速倍率
+const GUARD_DRAIN = 12;      // 格挡每秒体力消耗
+const PARRY_MS = 180;        // 完美格挡窗口
+const DODGE_COST = 10;       // 翻滚体力
+const DODGE_CD = 1200;       // 翻滚冷却
+const DODGE_TIME = 250;      // 翻滚无敌时长
+const DIVE_COST = 10;        // 空中飞扑体力
+const DIVE_CD = 900;         // 飞扑冷却
+const DIVE_TIME = 420;       // 飞扑持续
+const WHIFF_RECOVER = 140;   // 空挥硬直
+const DIVE_RECOVER = 300;    // 飞扑落地硬直
 
 const CHARS = {
   maimao: { id: 'maimao', name: '奶牛猫', skillName: '战吼' },
@@ -120,31 +166,53 @@ function genRoomCode() {
 
 // ---------- 战斗实例（每局私有，避免跨房间串扰）----------
 class Match {
-  constructor(entries) {
-    // entries: [{ pid, char, side, playerName }]
+  constructor(entries, sceneId) {
+    // entries: [{ pid, char, side, playerName }]；sceneId 为 null/未指定时随机地形
     this.state = 'playing';
     this.winner = null;
     this.fighters = {};
     this.fx = [];
-    this.scene = SCENES[Math.floor(Math.random() * SCENES.length)];
+    this.scene = SCENES[sceneId] || SCENES[Math.floor(Math.random() * SCENES.length)];
     for (const e of entries) {
       this.fighters[e.pid] = {
         pid: e.pid,
         char: e.char,
         name: CHARS[e.char].name,
         playerName: e.playerName,
-        x: e.side === 1 ? 250 : WORLD_W - 250,
+        // 出生点按地图宽度取 30% / 70%，宽地图开局也能同屏看到双方
+        x: Math.round(this.scene.w * (e.side === 1 ? 0.3 : 0.7)),
         y: this.scene.ground,
         vx: 0, vy: 0,
         onGround: true,
         facing: e.side === 1 ? 1 : -1,
         hp: MAX_HP, st: MAX_ST, rage: 0,
         gumLeft: 0,
-        cd: { scratch: 0, hiss: 0, gum: 0, skill: 0 },
+        cd: { scratch: 0, hiss: 0, gum: 0, skill: 0, dodge: 0, dive: 0 },
         hissCount: 0,
         empowered: false,
         hurt: 0,
         input: { left: false, right: false, jump: false },
+        ai: !!e.ai,
+        aiTimer: 0,
+        aiAct: 0,
+        // 机制状态：凝视（老吴）/ 龙相（耄耋）/ 耐看（丑橘）
+        gaze: 0, gazeTimer: 0,
+        dragon: 0,
+        tank: 0,
+        // 通用状态计时
+        weakLeft: 0, weakRate: 0,      // 自身攻击力削弱
+        shieldLeft: 0, shieldRate: 0,  // 自身减伤
+        vulnLeft: 0, vulnRate: 0,      // 自身受伤加深
+        reachLeft: 0,                  // 攻击距离缩短
+        dashLeft: 0, dashHit: false, dashDir: 1,   // 基米冲锋
+        firstHitLeft: e.char === 'wang' ? 5000 : 0,
+        firstHitUsed: false,
+        speedLeft: 0, speedRate: 1,
+        // 基础操作：格挡 / 眩晕 / 翻滚 / 飞扑 / 收招硬直 / 下穿平台
+        guard: false, guarding: false, guardTime: 0,
+        stunLeft: 0, rollLeft: 0, rollDir: 1,
+        diveLeft: 0, diveHit: false, recoverLeft: 0, dropTimer: 0,
+        aiGuardLeft: 0,
       };
     }
   }
@@ -159,9 +227,32 @@ class Match {
 
   damage(target, amount, source, opts = {}) {
     if (this.state !== 'playing') return;
-    target.hp -= amount;
+    // 翻滚期间无敌
+    if (target.rollLeft > 0) return;
+    // 格挡：普通抓挠可挡，飞扑（overhead）不可挡
+    if (opts.blockable && target.guarding) {
+      if (target.guardTime <= PARRY_MS) {
+        // 完美格挡：免伤、攻击方硬直、自己回怒气
+        target.rage = Math.min(MAX_RAGE, target.rage + 10);
+        if (source) {
+          source.stunLeft = Math.max(source.stunLeft, 600);
+          source.recoverLeft = Math.max(source.recoverLeft, 200);
+        }
+        this.pushFx({ kind: 'line', pid: target.pid, text: '完美格挡！' });
+        return;
+      }
+      this.pushFx({ kind: 'line', pid: target.pid, text: '格挡' });
+      amount *= 0.3; // 普通格挡：正面减伤 70%
+    }
+    let dealt = amount;
+    if (target.shieldLeft > 0) dealt *= (1 - target.shieldRate);
+    if (target.vulnLeft > 0) dealt *= (1 + target.vulnRate);
+    target.hp -= dealt;
     target.hurt = 220;
-    if (!opts.noInterrupt) target.gumLeft = 0; // 受击打断嚼口香糖
+    if (!opts.noInterrupt) {
+      target.gumLeft = 0; // 受击打断嚼口香糖
+      target.rage = Math.min(MAX_RAGE, target.rage + HURT_RAGE); // 挨打积累怒气
+    }
     if (target.hp <= 0) {
       target.hp = 0;
       this.state = 'ended';
@@ -174,29 +265,81 @@ class Match {
     if (this.state !== 'playing') return;
     const foe = this.foeOf(f);
     if (!foe) return;
+    if (f.stunLeft > 0 || f.recoverLeft > 0) return;
+
+    // 翻滚：短距离无敌位移
+    if (act === 'dodge') {
+      if (!f.onGround || f.cd.dodge > 0 || f.st < DODGE_COST) return;
+      f.st -= DODGE_COST;
+      f.cd.dodge = DODGE_CD;
+      f.rollLeft = DODGE_TIME;
+      f.rollDir = f.input.left ? -1 : (f.input.right ? 1 : f.facing);
+      return;
+    }
+
+    // 格挡期间不能出招
+    if (f.guarding) return;
 
     if (act === 'scratch') {
+      // 空中抓挠 = 飞扑：过顶攻击，不可被格挡
+      if (!f.onGround) {
+        if (f.cd.dive > 0 || f.diveLeft > 0 || f.st < DIVE_COST) return;
+        f.st -= DIVE_COST;
+        f.cd.dive = DIVE_CD;
+        f.diveLeft = DIVE_TIME;
+        f.diveHit = false;
+        f.vy = 520;
+        f.vx = f.facing * 320;
+        this.pushFx({ kind: 'slash', pid: f.pid, x: f.x + f.facing * 30, y: f.y - 40 });
+        return;
+      }
       if (f.cd.scratch > 0 || f.st < SCRATCH_COST) return;
       f.st -= SCRATCH_COST;
       f.cd.scratch = ACTION_CD;
 
-      let dmg = SCRATCH_BASE + f.rage * RAGE_DMG;
-      // 耄耋被动：每 3 次哈气强化一次抓挠 +20
-      if (f.char === 'maodie' && f.empowered) {
-        dmg += 20;
-        f.empowered = false;
-        this.pushFx({ kind: 'empower', pid: f.pid });
+      // 老吴基础伤害 +1；其余猫使用标准基础伤害
+      let dmg = SCRATCH_BASE + (f.char === 'laowu' ? 1 : 0) + f.rage * RAGE_DMG;
+
+      // 老吴·一动不动：消耗全部凝视层数，每层 +4
+      if (f.char === 'laowu' && f.gaze > 0) {
+        dmg += f.gaze * 4;
+        f.gaze = 0;
+        f.gazeTimer = 0;
       }
-      this.pushFx({ kind: 'slash', pid: f.pid, x: f.x + f.facing * 46, y: f.y - 78 });
+      // 耄耋·龙相：消耗全部层数，每层 +6；满 3 层触发强化表现
+      if (f.char === 'maodie' && f.dragon > 0) {
+        dmg += f.dragon * 6;
+        if (f.dragon >= 3) this.pushFx({ kind: 'empower', pid: f.pid });
+        f.dragon = 0;
+        f.hissCount = 0;
+        f.empowered = false;
+      }
+      // 王之登场：开局首次抓挠额外 +4
+      if (f.char === 'wang' && f.firstHitLeft > 0 && !f.firstHitUsed) {
+        dmg += 4;
+        f.firstHitUsed = true;
+      }
+      // 被蔑视 / 鬼脸削弱时自身伤害降低
+      if (f.weakLeft > 0) dmg *= (1 - f.weakRate);
+      this.pushFx({ kind: 'slash', pid: f.pid, x: f.x + f.facing * 40, y: f.y - 56 });
 
       const dx = Math.abs(foe.x - f.x);
       const dy = Math.abs(foe.y - f.y);
-      if (dx <= REACH_X && dy <= REACH_Y) {
-        // 老吴被动：对奶牛猫伤害翻倍
-        if (f.char === 'laowu' && foe.char === 'maimao') dmg *= 2;
+      const reachX = REACH_X * (f.reachLeft > 0 ? 0.75 : 1); // 被鬼脸吓到时会手短
+      // 距离甜区：贴脸（<55）伤害 -20%，爪尖命中打满
+      if (dx < 55) dmg *= 0.8;
+      if (dx <= reachX && dy <= REACH_Y) {
+        // 老吴·宿敌：对奶牛猫伤害 ×1.5
+        if (f.char === 'laowu' && foe.char === 'maimao') dmg *= 1.5;
+        // 丑橘·耐看：挨挠越多越抗挠（每层 -3%，最多 5 层）
+        if (foe.char === 'chouju') dmg *= (1 - Math.min(5, foe.tank) * 0.03);
         const dealt = round1(dmg);
-        this.damage(foe, dealt, f);
-        this.pushFx({ kind: 'dmg', pid: foe.pid, x: foe.x, y: foe.y - 140, amount: dealt });
+        this.damage(foe, dealt, f, { blockable: true });
+        if (foe.char === 'chouju') foe.tank = Math.min(5, foe.tank + 1);
+        this.pushFx({ kind: 'dmg', pid: foe.pid, x: foe.x, y: foe.y - 100, amount: dealt });
+      } else {
+        // 空挥硬直：没挠到会有收招惩罚
+        f.recoverLeft = Math.max(f.recoverLeft, WHIFF_RECOVER);
       }
       return;
     }
@@ -205,13 +348,17 @@ class Match {
       if (f.cd.hiss > 0 || f.st < HISS_COST) return;
       f.st -= HISS_COST;
       f.cd.hiss = ACTION_CD;
-      f.rage = Math.min(MAX_RAGE, f.rage + 5);
-      // 耄耋被动：哈气三次强化一次抓挠
+      // 基米·隔窗对峙：与对手贴近时哈气更激动，怒气 ×1.5
+      const close = Math.abs(foe.x - f.x) <= 160;
+      const gain = (f.char === 'maimao' && close) ? HISS_RAGE * 1.5 : HISS_RAGE;
+      f.rage = Math.min(MAX_RAGE, f.rage + gain);
+      // 耄耋·龙相：每次哈气叠 1 层（最多 3 层），抓挠时消耗
       if (f.char === 'maodie') {
-        f.hissCount += 1;
-        if (f.hissCount >= 3) { f.hissCount = 0; f.empowered = true; }
+        f.dragon = Math.min(3, f.dragon + 1);
+        f.hissCount = f.dragon;
+        f.empowered = f.dragon >= 3;
       }
-      this.pushFx({ kind: 'hiss', pid: f.pid, x: f.x + f.facing * 40, y: f.y - 92 });
+      this.pushFx({ kind: 'hiss', pid: f.pid, x: f.x + f.facing * 34, y: f.y - 66 });
       return;
     }
 
@@ -226,59 +373,246 @@ class Match {
     if (act === 'skill') {
       if (f.cd.skill > 0) return;
 
+      // 分段消耗：怒气 ≥30 时消耗 30 点，主动技升级为强化版
+      const boost = f.rage >= 30;
+      if (boost) f.rage -= 30;
+      const tag = boost ? '·强化' : '';
+
       if (f.char === 'maimao') {
-        // 战吼：随机台词 + 增益
-        f.cd.skill = SKILL_CD;
-        const table = [
-          { text: '老吴！', rage: 20 },
-          { text: '老吴~' },
-          { text: '老吴？', st: 10 },
-          { text: '吴老！', rage: 50, teleport: true },
-        ];
-        const pick = table[Math.floor(Math.random() * table.length)];
-        if (pick.rage) f.rage = Math.min(MAX_RAGE, f.rage + pick.rage);
-        if (pick.st) f.st = Math.min(MAX_ST, f.st + pick.st);
-        if (pick.teleport) {
-          f.x = clamp(foe.x - foe.facing * 110, WALL_PAD, WORLD_W - WALL_PAD);
-          f.y = this.scene.ground;
-          f.vy = 0;
-          f.onGround = true;
-        }
-        this.pushFx({ kind: 'line', pid: f.pid, text: pick.text });
+        // 基米·嗷呜冲锋：向对手冲刺，撞上就挠一爪并积累怒气
+        f.cd.skill = 9000;
+        f.dashLeft = 320;
+        f.dashHit = false;
+        f.dashPower = boost ? 10 : 6;
+        f.dashDir = foe.x >= f.x ? 1 : -1;
+        this.pushFx({ kind: 'line', pid: f.pid, text: '老吴！！' + tag });
+        return;
+      }
+
+      if (f.char === 'laowu') {
+        // 老吴·隔窗凝视：盯得对手发毛，伤害降低；强化后削弱更多、持续更久
+        f.cd.skill = 13000;
+        foe.weakLeft = boost ? 5000 : 4000;
+        foe.weakRate = boost ? 0.35 : 0.25;
+        f.speedLeft = boost ? 5000 : 4000;
+        f.speedRate = 0.8;
+        this.pushFx({ kind: 'line', pid: f.pid, text: '……' + tag });
         return;
       }
 
       if (f.char === 'wang') {
-        // 王之蔑视：+30 怒气 +30 体力
-        f.cd.skill = SKILL_CD;
-        f.rage = Math.min(MAX_RAGE, f.rage + 30);
-        f.st = Math.min(MAX_ST, f.st + 30);
-        this.pushFx({ kind: 'line', pid: f.pid, text: '王之蔑视' });
+        // 王之蔑视：削弱对手；强化后削弱更多、持续更久
+        f.cd.skill = 12000;
+        foe.weakLeft = boost ? 5000 : 4000;
+        foe.weakRate = boost ? 0.4 : 0.3;
+        f.vulnLeft = 2000;
+        f.vulnRate = 0.25;
+        this.pushFx({ kind: 'line', pid: f.pid, text: '呵。' + tag });
+        return;
+      }
+
+      if (f.char === 'maodie') {
+        // 耄耋·登神长阶：获得龙相层数，强化后直接叠满并减伤更多
+        f.cd.skill = 12000;
+        f.dragon = Math.min(3, f.dragon + (boost ? 3 : 2));
+        f.hissCount = f.dragon;
+        f.empowered = f.dragon >= 3;
+        f.shieldLeft = boost ? 2500 : 2000;
+        f.shieldRate = boost ? 0.3 : 0.2;
+        this.pushFx({ kind: 'line', pid: f.pid, text: '登神长阶！' + tag });
+        return;
+      }
+
+      if (f.char === 'chouju') {
+        // 丑橘·灵魂鬼脸：缩短对手攻击距离；强化后更久并附带一点伤害
+        f.cd.skill = 11000;
+        foe.reachLeft = boost ? 5000 : 4000;
+        if (boost && Math.abs(foe.x - f.x) <= 140) {
+          this.damage(foe, 4, f, { overhead: true });
+          this.pushFx({ kind: 'dmg', pid: foe.pid, x: foe.x, y: foe.y - 100, amount: 4 });
+        }
+        this.pushFx({ kind: 'line', pid: f.pid, text: '略～' + tag });
         return;
       }
     }
+  }
+
+  // 人机：服务器侧简单 AI，复用与真人相同的输入/动作接口
+  aiControl(f, foe, dt) {
+    if (!foe || this.state !== 'playing') return;
+    f.aiTimer -= dt;
+    f.aiAct -= dt;
+
+    const dx = foe.x - f.x;
+    const adx = Math.abs(dx);
+    f.input.left = false;
+    f.input.right = false;
+    // 人机偶尔架起格挡
+    if (f.aiGuardLeft > 0) {
+      f.aiGuardLeft -= dt;
+      f.input.guard = true;
+    } else {
+      f.input.guard = false;
+    }
+
+    // 保持中近距离：太远逼近，贴脸时小幅后撤
+    if (adx > 100) {
+      if (dx > 0) f.input.right = true; else f.input.left = true;
+    } else if (adx < 62) {
+      if (dx > 0) f.input.left = true; else f.input.right = true;
+    }
+
+    if (f.aiTimer <= 0) {
+      f.aiTimer = 260 + Math.random() * 420;
+      if (f.onGround && Math.random() < 0.18) f.input.jump = true;
+      // 对手在上方平台时尝试起跳追上去
+      if (f.onGround && foe.y < f.y - 30 && adx < 220 && Math.random() < 0.45) f.input.jump = true;
+    }
+
+    if (f.aiAct > 0) return;
+    f.aiAct = 240 + Math.random() * 320;
+
+    const canScratch = f.cd.scratch <= 0 && f.st >= SCRATCH_COST && adx <= REACH_X - 5;
+    const canGum = f.cd.gum <= 0 && f.hp <= 55;
+    const canHiss = f.cd.hiss <= 0 && f.st >= HISS_COST;
+    const canSkill = f.cd.skill <= 0;
+
+    if (Math.random() < 0.05) f.aiGuardLeft = 250 + Math.random() * 150;
+    if (f.hp < 40 && f.cd.dodge <= 0 && adx < 130 && Math.random() < 0.18) this.action(f, 'dodge');
+
+    if (canScratch && Math.random() < 0.85) this.action(f, 'scratch');
+    else if (canGum && Math.random() < 0.5) this.action(f, 'gum');
+    else if (canSkill && ((f.char === 'maimao' && adx > 180) || adx <= 200) && Math.random() < 0.45) this.action(f, 'skill');
+    else if (canHiss && adx > 110 && Math.random() < 0.35) this.action(f, 'hiss');
   }
 
   update(dt) {
     const sec = dt / 1000;
     const fs = this.list();
 
+    if (this.state === 'playing') {
+      for (const f of fs) if (f.ai) this.aiControl(f, this.foeOf(f), dt);
+    }
+
     for (const f of fs) {
+      const foe = this.foeOf(f);
+
+      // 状态计时
+      for (const k of ['weakLeft', 'shieldLeft', 'vulnLeft', 'reachLeft', 'firstHitLeft', 'speedLeft', 'stunLeft', 'recoverLeft', 'dropTimer']) {
+        if (f[k] > 0) f[k] = Math.max(0, f[k] - dt);
+      }
+
+      // 格挡：站定按住「防」消耗体力换减伤；刚架起瞬间可完美格挡
+      f.guarding = !!f.input.guard && f.onGround && f.stunLeft <= 0 && f.recoverLeft <= 0 && f.rollLeft <= 0 && f.st > 0;
+      if (f.guarding) {
+        f.guardTime += dt;
+        f.st = Math.max(0, f.st - GUARD_DRAIN * sec);
+        if (f.st <= 0) f.guarding = false;
+      } else {
+        f.guardTime = 0;
+      }
+
       // 移动
       let dir = 0;
       if (f.input.left) dir -= 1;
       if (f.input.right) dir += 1;
-      f.vx = dir * MOVE_SPEED;
-      if (f.input.jump && f.onGround) {
-        f.vy = this.scene.jumpVy;
-        f.onGround = false;
+      let spd = MOVE_SPEED;
+      if (f.speedLeft > 0) spd *= f.speedRate;
+      if (f.guarding) spd *= GUARD_SLOW;
+      if (f.stunLeft > 0 || f.recoverLeft > 0) spd = 0;
+      if (f.char === 'maimao' && foe && Math.abs(foe.x - f.x) > 400) spd *= 1.1; // 隔窗对峙：离远了更急
+      if (f.char === 'wang' && f.firstHitLeft > 0) spd *= 1.1;                    // 王之登场
+
+      if (f.rollLeft > 0) {
+        f.rollLeft -= dt;
+        f.vx = f.rollDir * 430;
+      } else if (f.dashLeft > 0) {
+        f.dashLeft -= dt;
+        f.vx = f.dashDir * 640;
+      } else if (f.diveLeft > 0) {
+        f.diveLeft -= dt;
+        f.vx = f.facing * 320;
+      } else {
+        f.vx = dir * spd;
+      }
+
+      if (f.input.jump && f.onGround && f.stunLeft <= 0 && f.recoverLeft <= 0 && f.rollLeft <= 0) {
+        if (f.guarding && f.y < this.scene.ground - 1) {
+          // 按住「防」+ 跳：从单向平台下穿
+          f.dropTimer = 250;
+          f.onGround = false;
+          f.y += 2;
+          f.vy = 80;
+        } else {
+          f.vy = this.scene.jumpVy;
+          f.onGround = false;
+        }
       }
       f.input.jump = false; // 跳跃为边沿触发
+      const prevY = f.y;
       f.vy += this.scene.gravity * sec;
       f.x += f.vx * sec;
+      f.x = clamp(f.x, WALL_PAD, this.scene.w - WALL_PAD);
       f.y += f.vy * sec;
-      if (f.y >= this.scene.ground) { f.y = this.scene.ground; f.vy = 0; f.onGround = true; }
-      f.x = clamp(f.x, WALL_PAD, WORLD_W - WALL_PAD);
+
+      // 老吴·一动不动：站定 1 秒叠 1 层凝视（最多 3 层）
+      if (f.char === 'laowu' && dir === 0 && f.dashLeft <= 0) {
+        f.gazeTimer += dt;
+        if (f.gazeTimer >= 1000) {
+          f.gaze = Math.min(3, f.gaze + 1);
+          f.gazeTimer -= 1000;
+        }
+      } else if (f.char === 'laowu') {
+        f.gazeTimer = 0;
+      }
+
+      // 基米·嗷呜冲锋命中判定
+      if (f.dashLeft > 0 && !f.dashHit && foe) {
+        if (Math.abs(foe.x - f.x) <= 60 && Math.abs(foe.y - f.y) <= 90) {
+          f.dashHit = true;
+          const dashDmg = f.dashPower || 6;
+          this.damage(foe, dashDmg, f);
+          f.rage = Math.min(MAX_RAGE, f.rage + 15);
+          this.pushFx({ kind: 'dmg', pid: foe.pid, x: foe.x, y: foe.y - 100, amount: dashDmg });
+        }
+      } else if (f.dashLeft <= 0) {
+        f.dashHit = false;
+      }
+
+      // 空中飞扑命中判定（过顶攻击，不可格挡）
+      if (f.diveLeft > 0 && !f.diveHit && foe) {
+        if (Math.abs(foe.x - f.x) <= 62 && Math.abs(foe.y - f.y) <= 90) {
+          f.diveHit = true;
+          this.damage(foe, 8, f, { overhead: true });
+          this.pushFx({ kind: 'dmg', pid: foe.pid, x: foe.x, y: foe.y - 100, amount: 8 });
+        }
+      } else if (f.diveLeft <= 0) {
+        f.diveHit = false;
+      }
+
+      // 落地判定：下落时吸附到最高的可站表面（单向平台或地面）
+      let landY = null;
+      if (f.vy >= 0) {
+        if (f.y >= this.scene.ground) landY = this.scene.ground;
+        if (f.dropTimer <= 0) {
+          for (const p of this.scene.platforms) {
+            if (f.x < p.x - FOOT_PAD || f.x > p.x + p.w + FOOT_PAD) continue;
+            if (prevY <= p.y + 0.5 && f.y >= p.y && (landY === null || p.y < landY)) landY = p.y;
+          }
+        }
+      }
+      if (landY !== null) {
+        f.y = landY;
+        f.vy = 0;
+        f.onGround = true;
+        // 飞扑落地进入收招硬直
+        if (f.diveLeft > 0) {
+          f.diveLeft = 0;
+          f.recoverLeft = Math.max(f.recoverLeft, DIVE_RECOVER);
+        }
+      } else {
+        f.onGround = false;
+      }
 
       // 冷却
       for (const k in f.cd) f.cd[k] = Math.max(0, f.cd[k] - dt);
@@ -287,11 +621,11 @@ class Match {
       // 体力自然恢复
       f.st = Math.min(MAX_ST, f.st + ST_REGEN * sec);
 
-      // 嚼口香糖：每秒 +1 血 +1 体力
+      // 嚼口香糖：每秒 +1.5 血 +1.5 体力（10s 共 15/15，受击会打断）
       if (f.gumLeft > 0 && this.state === 'playing') {
         f.gumLeft = Math.max(0, f.gumLeft - dt);
-        f.hp = Math.min(MAX_HP, f.hp + sec);
-        f.st = Math.min(MAX_ST, f.st + sec);
+        f.hp = Math.min(MAX_HP, f.hp + 1.5 * sec);
+        f.st = Math.min(MAX_ST, f.st + 1.5 * sec);
       }
     }
 
@@ -302,22 +636,22 @@ class Match {
 
       // 角色互推，避免完全重叠
       const [a, b] = fs;
-      const minD = 74;
+      const minD = 58;
       const d = b.x - a.x;
       if (Math.abs(d) < minD) {
         const push = (minD - Math.abs(d)) / 2 * (d < 0 ? -1 : 1);
-        a.x = clamp(a.x - push, WALL_PAD, WORLD_W - WALL_PAD);
-        b.x = clamp(b.x + push, WALL_PAD, WORLD_W - WALL_PAD);
+        a.x = clamp(a.x - push, WALL_PAD, this.scene.w - WALL_PAD);
+        b.x = clamp(b.x + push, WALL_PAD, this.scene.w - WALL_PAD);
       }
     }
 
     if (this.state !== 'playing') return;
 
-    // 丑橘被动：自己嚼口香糖时，对方每秒 -0.5 血
+    // 丑橘被动：自己嚼口香糖时，对方每秒 -1 血
     for (const f of fs) {
       if (f.char === 'chouju' && f.gumLeft > 0) {
         const foe = this.foeOf(f);
-        if (foe) this.damage(foe, 0.5 * sec, f, { noInterrupt: true });
+        if (foe) this.damage(foe, 1.0 * sec, f, { noInterrupt: true });
       }
     }
   }
@@ -346,6 +680,13 @@ class Match {
         },
         hissCount: f.hissCount,
         empowered: f.empowered,
+        gaze: f.gaze,
+        dragon: f.dragon,
+        tank: f.tank,
+        guard: f.guarding,
+        stun: f.stunLeft > 0,
+        roll: f.rollLeft > 0,
+        dive: f.diveLeft > 0,
         hurt: f.hurt > 0,
       };
     }
@@ -372,11 +713,19 @@ class Room {
     this.state = 'waiting';           // waiting | playing | ended
     this.match = null;                // 格斗 Match
     this.kill = null;                 // 基米杀 KillMatch
+    this.sceneId = null;              // 房主选定的地形 id；null = 随机
   }
 
   addPlayer(pid, ws, as) {
     const seat = this.players.size;
     this.players.set(pid, { seat, as, char: null, ws, name: ws.playerName || '玩家', isAI: false });
+  }
+
+  // 格斗人机：占一个座位，无 ws，由服务器侧 AI 驱动
+  addAI() {
+    const pid = 'ai_' + randId(4);
+    this.players.set(pid, { seat: this.players.size, as: 2, char: null, ws: null, name: '电脑猫', isAI: true });
+    return pid;
   }
 
   removePlayer(pid) {
@@ -405,6 +754,7 @@ class Room {
       mode: this.mode,
       maxPlayers: this.maxPlayers,
       state: this.state,
+      sceneId: this.sceneId,
       players: players.map(p => ({ as: p.as, seat: p.seat, char: p.char, name: p.displayName })),
     };
   }
@@ -419,21 +769,35 @@ class Room {
 
   bothPicked() {
     const ps = [...this.players.values()];
-    return ps.length === 2 && ps.every(p => p.char);
+    if (ps.length !== 2) return false;
+    if (!ps.every(p => p.char || p.isAI)) return false;
+    // 人机在开战前自动选一个与真人不同的角色
+    const human = ps.find(p => !p.isAI);
+    for (const p of ps) {
+      if (p.isAI && !p.char) {
+        const pool = CHAR_IDS.filter(id => !human || id !== human.char);
+        p.char = pool[Math.floor(Math.random() * pool.length)];
+      }
+    }
+    return ps.every(p => p.char);
   }
 
   start() {
     const raw = [...this.players.entries()].map(([pid, p]) => ({
-      pid, char: p.char, side: p.as, name: p.name,
+      pid, char: p.char, side: p.as, name: p.name, ai: !!p.isAI,
     }));
     const entries = dedupeNames(raw).map(e => ({
-      pid: e.pid, char: e.char, side: e.side, playerName: e.displayName,
+      pid: e.pid, char: e.char, side: e.side, playerName: e.displayName, ai: !!e.ai,
     }));
-    this.match = new Match(entries);
+    this.match = new Match(entries, this.sceneId);
     this.state = 'playing';
     this.broadcast({
       type: 'start',
-      world: { w: WORLD_W, h: WORLD_H, ground: this.match.scene.ground, scene: this.match.scene.id, sceneName: this.match.scene.name },
+      world: {
+        w: this.match.scene.w, h: WORLD_H, ground: this.match.scene.ground,
+        scene: this.match.scene.id, sceneName: this.match.scene.name,
+        platforms: this.match.scene.platforms,
+      },
       players: entries.map(e => ({ as: e.side, char: e.char, name: CHARS[e.char].name, playerName: e.playerName })),
     });
     broadcastLobby();
@@ -452,7 +816,7 @@ class Room {
     const payload = JSON.stringify(snap);
     const fxPayload = fx.length ? JSON.stringify({ type: 'fx', events: fx }) : null;
     for (const p of this.players.values()) {
-      if (p.ws.readyState !== 1) continue;
+      if (!p.ws || p.ws.readyState !== 1) continue;
       p.ws.send(payload);
       if (fxPayload) p.ws.send(fxPayload);
     }
@@ -553,7 +917,9 @@ wss.on('connection', (ws, req) => {
         const mode = msg.mode === 'kill' ? 'kill' : 'fight';
         const id = genRoomCode();
         const room = new Room(id, mode);
+        const vsAI = mode === 'fight' && !!msg.ai;
         room.addPlayer(playerId, ws, 1);
+        if (vsAI) room.addAI();
         rooms.set(id, room);
         myRoom = room;
         const me = room.players.get(playerId);
@@ -589,6 +955,17 @@ wss.on('connection', (ws, req) => {
         if (myRoom.bothPicked()) myRoom.start();
         break;
       }
+      case 'map': {
+        // 格斗房主在等待阶段自由选图；sceneId = 'random' 或 null 表示随机
+        if (!myRoom || myRoom.mode !== 'fight' || myRoom.state !== 'waiting') return;
+        if (myRoom.seatOf(playerId) !== 0) return;
+        const sid = msg.sceneId;
+        if (sid === 'random' || sid === null || sid === undefined) myRoom.sceneId = null;
+        else if (sid === 0 || sid === 1 || sid === 2) myRoom.sceneId = sid;
+        else return;
+        myRoom.broadcastRoom();
+        break;
+      }
       case 'start_kill': {
         if (!myRoom || myRoom.mode !== 'kill') return;
         if (myRoom.seatOf(playerId) !== 0) return; // 仅房主（座位 0）可开始
@@ -622,6 +999,7 @@ wss.on('connection', (ws, req) => {
         f.input.left = !!msg.left;
         f.input.right = !!msg.right;
         if (msg.jump) f.input.jump = true;
+        f.input.guard = !!msg.guard;
         break;
       }
       case 'action': {
@@ -664,7 +1042,7 @@ wss.on('connection', (ws, req) => {
       room.state = 'ended';
     }
     room.removePlayer(playerId);
-    if (room.players.size === 0) {
+    if ([...room.players.values()].every(p => p.isAI)) {
       room.destroyKill();
       rooms.delete(room.id);
     } else {
