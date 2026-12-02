@@ -25,3 +25,7 @@ dist/
 build/
 tmp/
 temp/
+
+# AI context docs (local only)
+CLAUDE.md
+**/CLAUDE.md
